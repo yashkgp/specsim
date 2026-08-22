@@ -12,3 +12,6 @@ build/
 .specsim-cache/
 *.db
 !src/specsim/profile/schema.sql
+
+# OMC operational state -- session artifacts, not project files
+.omc/

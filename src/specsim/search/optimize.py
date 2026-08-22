@@ -73,16 +73,41 @@ class Evaluation:
         )
 
     @property
-    def meets_slo(self) -> bool:
+    def violations(self) -> list[str]:
+        """Every reason this config fails, in the user's terms.
+
+        Returned as a list rather than a bool so a refusal can name the *binding*
+        constraint. Reporting only TPOT when the real problem is a queue that never
+        drained produces a refusal the user cannot act on -- they look at a TPOT well
+        inside target and conclude the tool is broken.
+        """
+        reasons: list[str] = []
         if self.result.unfinished > 0:
-            # The queue never drained: the config cannot sustain the offered load at all,
-            # whatever its percentiles say about the requests that did finish.
-            return False
+            reasons.append(
+                f"the queue never drained -- {self.result.unfinished} of "
+                f"{len(self.result.requests)} requests were still outstanding when the "
+                "workload ended, so this config cannot sustain the offered load at all"
+            )
         if self.slo.ttft_ms_p90 is not None and self.ttft_p90_ms > self.slo.ttft_ms_p90:
-            return False
-        return not (
-            self.slo.tpot_ms_p90 is not None and self.tpot_p90_ms > self.slo.tpot_ms_p90
-        )
+            reasons.append(
+                f"TTFT p90 {self.ttft_p90_ms:.0f} ms exceeds the "
+                f"{self.slo.ttft_ms_p90:.0f} ms target"
+            )
+        if self.slo.tpot_ms_p90 is not None and self.tpot_p90_ms > self.slo.tpot_ms_p90:
+            reasons.append(
+                f"TPOT p90 {self.tpot_p90_ms:.1f} ms exceeds the "
+                f"{self.slo.tpot_ms_p90:.1f} ms target"
+            )
+        if self.result.preemptions > 0 and reasons:
+            reasons.append(
+                f"({self.result.preemptions} preemptions -- KV cache exhausted, which is "
+                "usually the underlying cause)"
+            )
+        return reasons
+
+    @property
+    def meets_slo(self) -> bool:
+        return not self.violations
 
     def tpot_estimate(self) -> Estimate:
         """TPOT p90 as an interval, widened by the step model's own uncertainty.

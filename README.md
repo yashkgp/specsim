@@ -4,36 +4,55 @@
 `vllm serve` flags to run — including whether speculative decoding helps, at what draft
 length, and above what concurrency to turn it down.**
 
-> ### Status: pre-validation
-> The numbers in the example below are **format illustrations, not results.** No accuracy
-> claim in this README is live until [`VALIDATION.md`](VALIDATION.md) is filled in from a
-> passing `specsim validate` run. This banner comes off at v0.1.0 — see
-> [`DECISIONS.md`](DECISIONS.md) D-011 for the gate.
+> ### Status: validated, not yet public
+> The accuracy claims below are live and CI-enforced — see
+> [`VALIDATION.md`](VALIDATION.md). What is *not* here: any number measured on our own
+> hardware. specsim was built without a GPU, and its `SELF_MEASURED` provenance tier is
+> empty by construction. Read
+> ["where specsim is wrong"](VALIDATION.md#where-specsim-is-wrong) before trusting a
+> recommendation.
+
+Real output, not a mock-up:
 
 ```console
-$ specsim advise --model meta-llama/Llama-3.1-8B-Instruct --gpus 4 --device h100_sxm \
-                 --trace sharegpt --qps 8 --ttft 300 --tpot 15
+$ specsim advise --model meta-llama/Llama-3.1-8B-Instruct --gpus 1 --device h100_sxm \
+                 --trace gsm8k --qps 20 --ttft 300 --tpot 25 \
+                 --current-flags "--max-num-seqs 512"
 ```
 
 ```
-Top config (TPOT p90 = 11.2 ± 1.1 ms, $0.42/M tok, 94% SLO goodput)   [INTERPOLATED · THIRD_PARTY]
-  tp=4  max_num_seqs=128  max_num_batched_tokens=8192  kv=fp8
-  speculative: eagle3, k=3   (alpha = [.75 .55 .41], n=2000/position, src: eagle3-paper)
-  → net speedup 1.71x  vs  1.94x under the constant-alpha assumption (naive overshoots 13%)
+Top config (TPOT p90 = 4.0 ± 0.4 ms, $0.25/M tok, 100% SLO goodput)   [INTERPOLATED · THIRD_PARTY]
+  tp=1  max_num_seqs=64  max_num_batched_tokens=512  kv=fp8
+  speculative: eagle3, k=2   (alpha = [0.72 0.67], domain=gsm8k, src: specdecode-bench)
+  → E[tokens] = 2.20 ± 0.00 per round; the constant-alpha assumption would be +1.4% off
 
-  Draft length collapses under load — paste this table, don't pick one k:
-    "num_speculative_tokens_per_batch_size": [[1,64,3],[65,128,1],[129,512,0]]
+  Draft length collapses under load — paste the table, don't pick one k:
+    "num_speculative_tokens_per_batch_size": [[1,15,4],[16,63,3],[64,64,2]]
 
-  ⚠ this table is ignored when --data-parallel-size > 1 (vLLM falls back to static k)
-  ⚠ MoE routing assumed uniform; real expert imbalance will degrade this estimate
+  ⚠ this table is ignored when --data-parallel-size > 1 (vLLM falls back to the static
+    num_speculative_tokens)
+  ⚠ crossover: speculation still pays at every concurrency examined, but the best draft
+    length drops to 1 at B=256 — lower k rather than switching off
 
 Run this:
-  vllm serve meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 4 \
-    --max-num-seqs 128 --max-num-batched-tokens 8192 --kv-cache-dtype fp8 \
-    --speculative-config '{"method":"eagle3","num_speculative_tokens":3,
-                           "num_speculative_tokens_per_batch_size":[[1,64,3],[65,128,1],[129,512,0]]}'
-  Diff vs your current flags:  max-num-seqs 256 → 128,  +kv fp8,  +eagle3 k=3
+  vllm serve meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 1 \
+    --max-num-seqs 64 --max-num-batched-tokens 512 --gpu-memory-utilization 0.9 \
+    --kv-cache-dtype fp8 \
+    --speculative-config '{"method":"eagle3","num_speculative_tokens":2,
+                           "num_speculative_tokens_per_batch_size":[[1,15,4],[16,63,3],[64,64,2]]}'
+
+(144 candidates -> 144 survive pruning; searched in 0.92s)
+
+Diff vs your current flags:
+  max-num-seqs 512 -> 64
+  +kv-cache-dtype fp8
+  +speculative-config ...
 ```
+
+Note what that last warning does *not* say. specsim will not tell you to switch
+speculation off here, because [published measurement](https://arxiv.org/abs/2601.11580)
+shows EAGLE staying net-positive through batch 128 on H100. What it says instead is that
+the right `k` falls from 4 to 2 across the concurrency range — a schedule, not a setting.
 
 ## Why this exists
 
@@ -96,11 +115,49 @@ REFUSED: no profile DB for 'a100_80g_sxm'. specsim will not extrapolate kernel t
          stamped LOW CONFIDENCE on every line.
 ```
 
+## What's actually been checked
+
+Full detail and caveats in [`VALIDATION.md`](VALIDATION.md); the short version:
+
+| Check | Result |
+|---|---|
+| Accepted length vs ~900K measured verification rounds (4 workloads × 2 proposers) | **exact** — the model is algebraically the same quantity, tolerance 1e-9 |
+| EAGLE speedup, Llama-3.1-8B, B=128, gsm8k (published 1.21x) | **1.260 ± 0.132** → +4.1%, published value inside our interval |
+| EAGLE speedup, Llama-3-70B, B=1, tp=4 (published up to 1.96x) | **2.039 ± 0.308** → +4.0%, inside interval |
+| KV-cache formulas vs vLLM v0.27.1 source, incl. MLA and fp8 scales | **match** |
+| Architecture parsing vs published parameter counts (5 models) | **within 0.1%** |
+| Published qualitative findings encoded as CI-enforced properties | **4/4 hold** |
+
+Explicitly **not** claimed: top-1 ranking within 5% of measured best, Spearman ρ on config
+ranking, step-time MAPE, crossover-QPS error, or CI-calibration coverage. Each needs
+measurements on our own hardware that do not exist, so each is listed as not-claimed
+rather than quietly dropped.
+
+### One finding worth the repo existing
+
+The V1 design assumed that modelling acceptance as a single scalar `α` "systematically
+**over**estimates" expected tokens. Measured across all eight (workload, proposer) pairs
+that is false, and for n-gram it is backwards:
+
+| Proposer | Signed error of the constant-α model |
+|---|---|
+| EAGLE | −6.1% … +14.0% (both signs, small) |
+| n-gram | **−18.7% … −70.5%** (always a large *under*estimate) |
+
+n-gram acceptance is bimodal. α₁ is low because the suffix match usually fails outright
+(0.157 on gsm8k), but *conditional* on the first token landing, later positions accept at
+0.6–0.96 — a hit means a genuine copy run out of the context. A constant-α model anchored
+at α₁ therefore understates n-gram badly.
+
+The practical cost of believing the original assumption: you turn n-gram **off when it
+should be on**, and you are most wrong on code editing, where measured accepted length is
+**9.65 tokens per round**.
+
 ## Comparison
 
 | | specsim | [Vidur](https://arxiv.org/abs/2405.05465) (MLSys'24) | [AIConfigurator](https://arxiv.org/pdf/2601.06288) (NVIDIA) | [SpecDecode-Bench](https://arxiv.org/abs/2601.11580) |
 |---|---|---|---|---|
-| Accuracy | see [VALIDATION.md](VALIDATION.md) | <9% latency error | 6–12% MAPE on TPOT | measured, not predicted |
+| Accuracy | +4.1% on published speedup anchors ([details](VALIDATION.md)) | <9% latency error | 6–12% MAPE on TPOT | measured, not predicted |
 | Spec decode | first-class, per-position α | not a focus | supported | the entire subject |
 | Emits runnable flags | ✅ incl. dynamic-SD table | config, not command | ✅ | ❌ |
 | Calibrated intervals | ✅ every number | point estimates | point estimates | measured spread |

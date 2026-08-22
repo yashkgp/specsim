@@ -206,11 +206,15 @@ def advise(
     ]
     feasible = [e for e in evaluations if e.meets_slo]
     if not feasible:
-        best_effort = min(evaluations, key=lambda e: e.tpot_p90_ms)
+        # Rank by how few things are wrong, then by latency, so the reported near-miss is
+        # genuinely the closest rather than merely the fastest among failures.
+        closest = min(evaluations, key=lambda e: (len(e.violations), e.tpot_p90_ms))
+        detail = "; ".join(closest.violations)
         raise RefusedError(
-            f"REFUSED: no config meets the SLO at {qps} QPS. The closest reaches "
-            f"TPOT p90 = {best_effort.tpot_p90_ms:.1f} ms "
-            f"(target {slo.tpot_ms_p90} ms). Reduce QPS, relax the SLO, or add GPUs."
+            f"REFUSED: no config meets the SLO at {qps} QPS. The closest "
+            f"(tp={closest.cfg.tp_size} max_num_seqs={closest.cfg.max_num_seqs} "
+            f"max_num_batched_tokens={closest.cfg.max_num_batched_tokens}) fails because "
+            f"{detail}. Reduce QPS, relax the SLO, or add GPUs."
         )
 
     frontier = pareto_frontier(feasible)

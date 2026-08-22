@@ -125,9 +125,15 @@ def target_step_model(
     # experts do work, so the *active* parameter count drives compute even though the full
     # count drives memory -- the distinction that makes Mixtral cheap to run and expensive
     # to hold.
+    #
+    # Divided by tp_size: tensor parallelism shards the heads and the MLP intermediate
+    # dimension, so each rank issues 1/tp of the FLOPs. Omitting this would leave the
+    # token-linear term independent of tp, which understates what tensor parallelism buys
+    # at high concurrency -- exactly the regime where the compute term decides whether
+    # speculation still pays.
     active_params = _active_param_count(model)
     c_compute = (2.0 * active_params) / (
-        peak_flops_for(device, cfg.dtype) * TENSOR_CORE_EFFICIENCY
+        peak_flops_for(device, cfg.dtype) * TENSOR_CORE_EFFICIENCY * cfg.tp_size
     )
 
     return LinearStepModel(

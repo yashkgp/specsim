@@ -26,6 +26,13 @@ def golden() -> dict[str, Any]:
 
 
 @pytest.fixture(scope="session")
+def golden_speedup() -> dict[str, Any]:
+    with (GOLDEN_DIR / "speedup.yaml").open() as fh:
+        data: dict[str, Any] = yaml.safe_load(fh)
+    return data
+
+
+@pytest.fixture(scope="session")
 def traces() -> dict[tuple[str, str], TraceStats]:
     """Every (dataset, proposer) trace, fetched once per session.
 

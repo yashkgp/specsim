@@ -57,7 +57,7 @@ def fetch_acceptance_trace(dataset: str, *, timeout: float = 30.0) -> Path:
     url = f"{SPECDECODE_BENCH_RAW}/combined_{dataset}.jsonl"
     tmp = dest.with_suffix(".partial")
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
             if resp.status != 200:
                 raise FetchUnavailableError(f"{url} returned HTTP {resp.status}")
             tmp.write_bytes(resp.read())

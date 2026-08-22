@@ -1,0 +1,255 @@
+"""specsim command line."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import click
+
+from specsim import REPLICATES_VLLM, __version__
+from specsim.hw.device import UnknownDeviceError, available_devices, load_device
+from specsim.model.spec import bundled_models, load_model
+from specsim.report.advise import RefusedError, advice_to_dict, advise
+from specsim.spec_decode.acceptance import AcceptanceProfile
+from specsim.spec_decode.step_model import optimal_k_curve
+from specsim.types import SLO
+from specsim.validate.fetch import (
+    TRACE_DATASETS,
+    FetchUnavailableError,
+    fetch_acceptance_trace,
+)
+from specsim.validate.traces import load_trace_stats
+from specsim.workload.traces import load_workload
+
+PROPOSER_TO_TRACE_KEY = {"eagle3": "eagle", "ngram": "ngram"}
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.version_option(version=__version__, prog_name="specsim")
+def main() -> None:
+    """Configuration recommender for vLLM deployments.
+
+    specsim computes the num_speculative_tokens_per_batch_size table for your model,
+    GPUs, traffic and SLO -- a vLLM field that exists and has no documented methodology
+    for choosing its values.
+    """
+
+
+def _load_profile(
+    trace: str, proposer: str, target_model: str
+) -> AcceptanceProfile | None:
+    """Load a measured acceptance profile, or return None when speculation is off."""
+    if proposer == "off":
+        return None
+    key = PROPOSER_TO_TRACE_KEY.get(proposer)
+    if key is None:
+        raise click.ClickException(
+            f"no measured acceptance profile is available for proposer {proposer!r}. "
+            f"Measured profiles exist for {sorted(PROPOSER_TO_TRACE_KEY)}; specsim will "
+            "not synthesise an acceptance curve."
+        )
+    if trace not in TRACE_DATASETS:
+        raise click.ClickException(
+            f"acceptance profiles are measured per workload, and {trace!r} has none. "
+            f"Measured workloads: {', '.join(TRACE_DATASETS)}."
+        )
+    try:
+        path = fetch_acceptance_trace(trace)
+    except FetchUnavailableError as exc:
+        raise click.ClickException(str(exc)) from exc
+    return load_trace_stats(path, key).to_profile(target_model=target_model)
+
+
+@main.command()
+@click.option("--model", required=True, help="HF model id, or a path to a local snapshot.")
+@click.option("--gpus", default=1, show_default=True, help="GPUs available on one node.")
+@click.option("--device", required=True, help=f"One of: {', '.join(available_devices())}")
+@click.option("--trace", default="sharegpt", show_default=True, help="Workload.")
+@click.option("--qps", default=8.0, show_default=True, help="Target queries per second.")
+@click.option("--ttft", type=float, default=None, help="TTFT p90 target, ms.")
+@click.option("--tpot", type=float, default=None, help="TPOT p90 target, ms.")
+@click.option(
+    "--proposers",
+    default="off,eagle3",
+    show_default=True,
+    help="Comma-separated proposers to consider.",
+)
+@click.option("--prefix-cache-hit-rate", default=0.0, show_default=True)
+@click.option(
+    "--allow-analytic",
+    is_flag=True,
+    help="Permit datasheet-roofline answers on uncalibrated hardware. Stamps every line "
+    "LOW CONFIDENCE.",
+)
+@click.option(
+    "--data-parallel",
+    is_flag=True,
+    help="Declare that you run with --data-parallel-size > 1, which makes vLLM ignore the "
+    "dynamic table.",
+)
+@click.option("--current-flags", default="", help="Your existing vllm serve args, to diff.")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+def advise_cmd(
+    model: str,
+    gpus: int,
+    device: str,
+    trace: str,
+    qps: float,
+    ttft: float | None,
+    tpot: float | None,
+    proposers: str,
+    prefix_cache_hit_rate: float,
+    allow_analytic: bool,
+    data_parallel: bool,
+    current_flags: str,
+    as_json: bool,
+) -> None:
+    """Recommend a config and print a runnable vllm serve command."""
+    try:
+        dev = load_device(device)
+    except UnknownDeviceError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    spec = load_model(model)
+    proposer_list = tuple(p.strip() for p in proposers.split(",") if p.strip())
+    spec_proposers = [p for p in proposer_list if p != "off"]
+    profile = _load_profile(trace, spec_proposers[0], spec.hf_id) if spec_proposers else None
+    shapes = load_workload(trace)
+
+    try:
+        advice = advise(
+            spec, dev,
+            gpus=gpus, qps=qps,
+            slo=SLO(ttft_ms_p90=ttft, tpot_ms_p90=tpot),
+            profile=profile,
+            request_shapes=shapes,
+            prefix_cache_hit_rate=prefix_cache_hit_rate,
+            allow_analytic=allow_analytic,
+            proposers=proposer_list,
+            data_parallel=data_parallel,
+        )
+    except RefusedError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(2)
+
+    if as_json:
+        payload = advice_to_dict(advice)
+        if current_flags:
+            from specsim.report.emit import flag_diff, serve_flags
+
+            recommended = serve_flags(spec.hf_id, advice.top.cfg, advice.table)
+            payload["flag_diff"] = [c.render() for c in flag_diff(current_flags, recommended)]
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    click.echo(advice.render())
+    if current_flags:
+        from specsim.report.emit import flag_diff, serve_flags
+
+        recommended = serve_flags(spec.hf_id, advice.top.cfg, advice.table)
+        changes = flag_diff(current_flags, recommended)
+        click.echo("")
+        if changes:
+            click.echo("Diff vs your current flags:")
+            for change in changes:
+                click.echo(f"  {change.render()}")
+        else:
+            click.echo("Your current flags already match the recommendation.")
+
+
+@main.command("curve")
+@click.option("--model", required=True)
+@click.option("--device", default="h100_sxm", show_default=True)
+@click.option("--trace", default="gsm8k", show_default=True)
+@click.option("--proposer", default="eagle3", show_default=True)
+@click.option("--tp", default=1, show_default=True)
+@click.option("--kv-len", default=0, help="Average KV length; 0 derives it from the trace.")
+def curve_cmd(
+    model: str, device: str, trace: str, proposer: str, tp: int, kv_len: int
+) -> None:
+    """Print the optimal-k-versus-concurrency curve and the table it produces."""
+    from specsim.report.emit import dynamic_sd_table
+    from specsim.types import DeployConfig
+
+    spec = load_model(model)
+    dev = load_device(device)
+    profile = _load_profile(trace, proposer, spec.hf_id)
+    if profile is None:
+        raise click.ClickException("curve requires a speculative proposer")
+
+    if kv_len == 0:
+        shapes = load_workload(trace)
+        kv_len = int(
+            sum(p + o / 2 for p, o in shapes) / len(shapes)
+        )
+
+    cfg = DeployConfig(
+        tp_size=tp, max_num_seqs=256, max_num_batched_tokens=8192, dtype="bf16",
+        kv_dtype="bf16", gpu_memory_utilization=0.90, enable_prefix_caching=True,
+        proposer=proposer, num_speculative_tokens=min(3, profile.max_k),
+    )
+    points = optimal_k_curve(
+        spec, dev, cfg, profile, avg_kv_len=kv_len, k_max=min(8, profile.max_k)
+    )
+
+    click.echo(
+        f"{spec.hf_id} on {dev.name} tp={tp}, {proposer} acceptance measured on "
+        f"'{trace}', avg_kv_len={kv_len}"
+    )
+    click.echo(f"{'batch':>7} {'best k':>7} {'speedup':>18} {'verify share':>13}")
+    for point in points:
+        click.echo(
+            f"{point.batch_size:7d} {point.best_k:7d} "
+            f"{point.speedup.format(precision=3):>18} {point.verify_share * 100:12.0f}%"
+        )
+    table = dynamic_sd_table(points, max_batch_size=cfg.max_num_seqs)
+    click.echo("")
+    click.echo("num_speculative_tokens_per_batch_size:")
+    click.echo("  " + json.dumps([list(t) for t in table]))
+
+
+@main.command("info")
+def info_cmd() -> None:
+    """What specsim knows, and how much of it is measured."""
+    from specsim.cost.analytic import CALIBRATED_DEVICE
+
+    click.echo(f"specsim {__version__}  (replicates vLLM {REPLICATES_VLLM})")
+    click.echo("")
+    click.echo("Devices with hardware parameters (datasheet only):")
+    for name in available_devices():
+        mark = "  [calibrated operator model]" if name == CALIBRATED_DEVICE else ""
+        click.echo(f"  {name}{mark}")
+    click.echo("")
+    click.echo("Models with bundled architecture configs:")
+    for name in bundled_models():
+        click.echo(f"  {name}")
+    click.echo("")
+    click.echo("Measured acceptance profiles (fetched at run time, not vendored):")
+    for name in TRACE_DATASETS:
+        click.echo(f"  {name}  (eagle, ngram)")
+    click.echo("")
+    click.echo(
+        "No self-measured data: specsim v0.1 has an empty SELF_MEASURED provenance tier.\n"
+        "See VALIDATION.md and CITATIONS.md."
+    )
+
+
+@main.command("validate")
+@click.option("--golden", default=None, help="Golden-set directory (defaults to bundled).")
+def validate_cmd(golden: str | None) -> None:
+    """Check specsim against published third-party measurements."""
+    import subprocess
+
+    root = Path(__file__).parents[2]
+    args = [sys.executable, "-m", "pytest", str(root / "tests" / "validation"), "-v"]
+    if golden:
+        click.echo(f"(golden override {golden!r} is not yet wired; using bundled set)")
+    raise SystemExit(subprocess.call(args, cwd=root))
+
+
+main.add_command(advise_cmd, name="advise")
+
+if __name__ == "__main__":
+    main()

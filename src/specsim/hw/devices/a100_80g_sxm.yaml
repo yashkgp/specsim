@@ -1,0 +1,16 @@
+# NVIDIA A100 SXM4 80GB (GA100). No FP8 tensor cores -- deliberately absent from
+# peak_flops so that requesting fp8 on this device fails loudly rather than silently
+# falling back to a bf16 ceiling.
+name: a100_80g_sxm
+sm_count: 108
+hbm_capacity_bytes: 85899345920      # 81920 MiB
+hbm_bandwidth_bytes_s: 2.039e12      # HBM2e
+l2_bytes: 41943040                   # 40 MB
+peak_flops:
+  bf16: 312e12
+  fp16: 312e12
+nvlink_domain_size: 8
+nvlink_bw_bytes_s: 300e9             # NVLink 3: 600 GB/s bidirectional
+pcie_bw_bytes_s: 32e9                # PCIe Gen4 x16, per direction
+hourly_cost_usd: 1.29
+sources: ["nvidia-a100-datasheet"]

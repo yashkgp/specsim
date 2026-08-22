@@ -1,0 +1,16 @@
+# NVIDIA GeForce RTX 4090 24GB (AD102). Consumer card: no NVLink, and 24 GB puts hard
+# limits on what fits -- the memory model will reject most 70B configs outright.
+name: rtx4090
+sm_count: 128
+hbm_capacity_bytes: 25757220864      # 24564 MiB GDDR6X
+hbm_bandwidth_bytes_s: 1008e9
+l2_bytes: 75497472                   # 72 MB
+peak_flops:
+  bf16: 165.2e12
+  fp16: 165.2e12
+  fp8: 330.3e12
+nvlink_domain_size: 1
+nvlink_bw_bytes_s: 0.0
+pcie_bw_bytes_s: 32e9
+hourly_cost_usd: 0.44
+sources: ["nvidia-rtx4090-datasheet"]

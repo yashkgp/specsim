@@ -1,0 +1,19 @@
+# NVIDIA H100 SXM5 80GB (GH100).
+# All values are datasheet / nvidia-smi figures -- VENDOR_SPEC provenance. Nothing here
+# is a latency prediction; these set roofline ceilings and memory capacity only.
+name: h100_sxm
+sm_count: 132
+hbm_capacity_bytes: 85520809984      # 81559 MiB as reported by nvidia-smi
+hbm_bandwidth_bytes_s: 3.35e12       # HBM3, 3.35 TB/s
+l2_bytes: 52428800                   # 50 MB
+peak_flops:
+  # Dense tensor-core throughput. NVIDIA's headline 1979 TFLOPS BF16 is the *sparse*
+  # number; using it would understate every roofline bound by 2x.
+  bf16: 989.4e12
+  fp16: 989.4e12
+  fp8: 1978.9e12
+nvlink_domain_size: 8                # HGX H100 baseboard
+nvlink_bw_bytes_s: 450e9             # NVLink 4: 900 GB/s bidirectional -> 450 GB/s per direction
+pcie_bw_bytes_s: 64e9                # PCIe Gen5 x16, per direction
+hourly_cost_usd: 2.99                # street on-demand, Aug 2026; see DECISIONS.md D-009
+sources: ["nvidia-h100-datasheet"]

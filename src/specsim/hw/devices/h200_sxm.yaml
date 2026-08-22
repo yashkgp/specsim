@@ -1,0 +1,15 @@
+# NVIDIA H200 SXM 141GB. Same GH100 compute die as H100 SXM, more and faster HBM.
+name: h200_sxm
+sm_count: 132
+hbm_capacity_bytes: 151397597184     # 144384 MiB
+hbm_bandwidth_bytes_s: 4.8e12        # HBM3e
+l2_bytes: 52428800
+peak_flops:
+  bf16: 989.4e12
+  fp16: 989.4e12
+  fp8: 1978.9e12
+nvlink_domain_size: 8
+nvlink_bw_bytes_s: 450e9
+pcie_bw_bytes_s: 64e9
+hourly_cost_usd: 3.99
+sources: ["nvidia-h200-datasheet"]

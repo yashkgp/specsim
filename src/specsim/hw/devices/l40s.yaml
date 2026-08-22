@@ -1,0 +1,16 @@
+# NVIDIA L40S 48GB (AD102). PCIe card with no NVLink, so nvlink_domain_size is 1 --
+# any tp_size > 1 runs over PCIe and specsim will price it accordingly.
+name: l40s
+sm_count: 142
+hbm_capacity_bytes: 48305180672      # 46068 MiB GDDR6 with ECC
+hbm_bandwidth_bytes_s: 864e9
+l2_bytes: 100663296                  # 96 MB
+peak_flops:
+  bf16: 362.05e12
+  fp16: 362.05e12
+  fp8: 733.0e12
+nvlink_domain_size: 1
+nvlink_bw_bytes_s: 0.0
+pcie_bw_bytes_s: 32e9                # PCIe Gen4 x16, per direction
+hourly_cost_usd: 0.99
+sources: ["nvidia-l40s-datasheet"]

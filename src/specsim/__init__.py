@@ -4,13 +4,13 @@ The product is the recommendation, not the simulator. See README.md.
 """
 
 from specsim.types import (
+    SLO,
     DeployConfig,
     DeviceSpec,
     Estimate,
     Fidelity,
     ModelSpec,
     Provenance,
-    SLO,
 )
 
 __version__ = "0.1.0.dev0"

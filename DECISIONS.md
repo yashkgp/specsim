@@ -1,0 +1,164 @@
+# Decisions
+
+Deviations from the V1 spec, and the reasoning behind every non-obvious choice. The spec
+requires that deviations be recorded here rather than made silently.
+
+---
+
+## D-001 — Scope: recommender, not full simulator
+
+**Spec §0 asks for the full six-week build. V1 ships the sharp version instead.**
+
+The spec's own first principle is "the product is the recommendation, not the simulator."
+Taken seriously, and combined with D-006 (no GPU), that argues for building the
+recommendation path end-to-end at full rigour rather than the full operator-profiling
+apparatus at low rigour. Every module in the spec's §1 layout exists except the two that
+require hardware (D-007).
+
+## D-002 — CI propagation is approximate, and deliberately so
+
+Component errors are treated as independent: half-widths combine in quadrature for sums,
+linearly for scalar products, and in relative quadrature for ratios and products of
+uncertain quantities. Composite fidelity and provenance are `max()` of components.
+
+**This is not rigorous.** Operator times within a single step are positively correlated
+(same clocks, same thermal state, same memory pressure), so quadrature under-states the
+true interval for a sum of many operators. A correlated model would need a covariance
+structure we have no data to estimate. The consequence is that specsim's intervals are, if
+anything, too tight on step time — which is exactly what the CI-calibration row in
+[VALIDATION.md](VALIDATION.md) measures. If coverage comes in below 0.85, this decision is
+the first suspect.
+
+Intervals are stored as absolute `(lo, mean, hi)` rather than a half-width because Wilson
+intervals on acceptance probabilities are genuinely asymmetric near 1.0, and symmetrising
+early discards the asymmetry we want to report.
+
+## D-003 — `Provenance` added alongside `Fidelity`
+
+The spec defines a four-tier `Fidelity` enum where `MEASURED` means "exact profiled point."
+With no GPU, specsim has no self-profiled points at all, so `MEASURED` alone would let a
+number fitted to someone else's published H100 result print identically to one we measured.
+That is precisely the kind of quiet overclaim the spec's principle 2 exists to prevent.
+
+`Provenance` (`SELF_MEASURED` / `THIRD_PARTY` / `VENDOR_SPEC` / `DERIVED`) is therefore a
+second, orthogonal axis. `Estimate.is_trustworthy` requires *both* fidelity ≤ INTERPOLATED
+and provenance ≤ THIRD_PARTY. Every `THIRD_PARTY` estimate must carry a citation key
+resolving to [CITATIONS.md](CITATIONS.md); the constructor enforces this.
+
+## D-004 — SpecDecode-Bench data is fetched, never vendored
+
+`github.com/SpecDecode-Bench/simulator` ships exactly the per-position acceptance traces
+specsim needs for validation (`data/llama3.1-8B/combined_{gsm8k,instructcoder,sharegpt,
+cnn}.jsonl`). **That repository has no LICENSE file**, so its contents are all rights
+reserved by default and cannot be redistributed inside an Apache-2.0 repo.
+
+`specsim validate` therefore fetches it at run time into a user-level cache
+(`~/.specsim/cache/`), and `validate/golden/` holds only *citations and expected values* —
+numbers we assert against, not copies of their data. Validation tests that need the traces
+are marked `@pytest.mark.network` and skip cleanly when offline, so CI without network
+still runs everything else.
+
+Their companion fork `github.com/SpecDecode-Bench/vllm` *is* Apache-2.0, so profiling
+instrumentation there may be adapted with attribution.
+
+## D-005 — Novelty claims corrected against the 2026 literature
+
+The spec (§5.4, §5.5) presents load-dependent optimal `k` as a specsim finding and
+proposes it as an upstream vLLM PR. Both premises are stale:
+
+1. **vLLM already ships the mechanism.** `num_speculative_tokens_per_batch_size` inside
+   `--speculative-config` takes exactly the `[start_bs, end_bs, optimal_K]` table the spec
+   proposes to discover, with `K=0` disabling speculation for a range
+   (`vllm-dynamic-sd`).
+2. **The finding itself is published.** SpecDecode-Bench (`specdecode-bench`) reports that
+   acceptance length varies markedly across positions, requests and datasets, and that
+   verification dominates execution. SDSL, Nightjar and DSDE cover load-dependent `k`
+   directly.
+
+specsim's contribution is restated accordingly: **vLLM's documentation gives an example
+table and no methodology for choosing the numbers.** specsim computes the table. The README
+launches on that, not on the curve.
+
+## D-006 — No self-measured data; refusal is the default
+
+Built on macOS/arm64 with no GPU and, by explicit choice, no GPU spend. Consequences:
+
+- The spec's §3.2 operator profiling and §9 sweep (20–30 h on 8×H100, £400–700) are not
+  performed.
+- Only H100 SXM has a literature-backed operator table. **Every other device refuses**
+  unless `--allow-analytic`, which stamps every output line `LOW CONFIDENCE`.
+- The spec's P0 target "recommended config within 5% of measured best" **is not claimed**,
+  because we have no measured best of our own to compare against. Neither are the
+  step-time MAPE rows. [VALIDATION.md](VALIDATION.md) states this in those words rather
+  than quietly omitting the rows.
+
+This is the spec's principle 3 ("never silently extrapolate to unmeasured hardware") taken
+to its logical end. The discipline is the selling point, not an apology.
+
+## D-007 — `profile/collect.py` and `acceptance_probe.py` are deferred, not stubbed
+
+Both require a GPU. Writing them untested would produce exactly the "TODO-style
+placeholder" the spec forbids as fake completion. They are absent, and this entry records
+that they are the first thing to write when hardware exists.
+
+What *does* ship: `profile/db.py` (SQLite read/write, schema-versioned, fully testable
+offline) and `profile/import_literature.py`, which builds a ProfileDB from cited published
+numbers. The DB format is the one `collect.py` will write into, so the deferral is a
+missing producer, not a missing format.
+
+## D-008 — Scheduler replica: behavioural, not line-by-line
+
+`sched/vllm_v1.py` replicates vLLM **v0.27.1**'s single token-budget scheduling loop and
+its documented behaviours: chunked prefill mixed with decodes, continuous-batching
+admission, block-aligned prefix-cache hashing, preemption with recompute-on-resume, and
+`num_tokens = Σ(k+1)` on verify steps.
+
+`vllm/v1/core/sched/scheduler.py` is ~143 KB. We do not claim a line-by-line
+reimplementation of it, and saying we did would be the easiest thing in this repo to
+disprove. The replica is read *against* that source and pinned to the version; CI warns
+when the installed vLLM's major/minor differs.
+
+## D-009 — `hourly_cost_usd` is a street price, not a fact
+
+Device hourly costs drive the `$/M tokens` objective and vary by provider, region,
+commitment and week. They are recorded as datasheet-adjacent `VENDOR_SPEC` values with a
+documented "as of" date and are overridable per-run. Cost *rankings* between configs are
+far more stable than absolute cost, which is why the objective reports the Pareto frontier
+rather than a single dollar figure.
+
+## D-010 — Crossover is reported per-regime, never universally
+
+The spec makes `crossover_qps` — "the lowest QPS at which spec decode is no longer better"
+— the headline number. Published measurement constrains this: SpecDecode-Bench measures
+EAGLE at 1.96x (B=1) decaying to 1.21x (B=128) on H100, **diminishing but never
+net-negative** across their whole tested range.
+
+So a tool that announced a low-QPS net-negative crossover for EAGLE-style proposers would
+be contradicting the best available measurement. specsim therefore separates two claims:
+
+- **"optimal k decays"** — well-supported, applies broadly, drives the emitted table.
+- **"turn it off entirely"** — asserted only in the regime SpecDecode-Bench did not
+  isolate: `proposer="draft"`, where a separate draft model's weights *and* KV cache are
+  subtracted from the target's KV blocks, raising preemption. `crossover_qps` returns a
+  regime label alongside its estimate and declines to claim net-negative for head-style
+  proposers outside memory pressure.
+
+## D-011 — Private until validated; the README banner is the gate
+
+The repository is private. It goes public only when [VALIDATION.md](VALIDATION.md) has real
+numbers and its "Where specsim is wrong" section is written — mirroring the spec's own kill
+criteria. Until then the README carries a pre-validation banner and its example output is
+labelled a format illustration.
+
+**Kill criterion, decided in advance:** if specsim cannot reproduce SpecDecode-Bench's
+speedup-vs-batch curve within 15%, all accuracy claims are dropped, the repo is reframed as
+an analysis and flag-generation tool, and the
+`num_speculative_tokens_per_batch_size` generator stands as the standalone contribution.
+That is still a useful outcome and is not a failure to hide.
+
+## D-012 — Distribution name is `specsim-vllm`
+
+`specsim` on PyPI is taken (v1.0.0, "Quick simulations of fiber spectrograph response"), so
+the spec's promised `pip install specsim` is unavailable. The distribution is
+`specsim-vllm`; the import name, module paths and CLI stay `specsim`, so the spec's §1
+layout is unchanged.

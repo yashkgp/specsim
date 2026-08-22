@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+# Third-party validation data is fetched at run time, never committed (DECISIONS.md D-004)
+.specsim-cache/
+*.db
+!src/specsim/profile/schema.sql

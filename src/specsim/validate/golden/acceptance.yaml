@@ -1,0 +1,91 @@
+# Golden set: acceptance model.
+#
+# Expected VALUES and citations only -- never copies of third-party data. The
+# SpecDecode-Bench traces these are derived from carry no license (DECISIONS.md D-004),
+# so `specsim validate` fetches them at run time and checks against the numbers below.
+#
+# Every figure here was produced by reading their published traces, not by us measuring
+# anything. Provenance is THIRD_PARTY throughout.
+
+meta:
+  source: specdecode-bench
+  target_model: meta-llama/Llama-3.1-8B-Instruct
+  hardware: NVIDIA H100 80GB
+  engine: vLLM (production, per the paper)
+  derived_on: 2026-08-22
+
+# ---------------------------------------------------------------------------
+# The sharp check: the per-position model is algebraically identical to the
+# empirical mean accepted length, so agreement must be exact, not approximate.
+# See validate/traces.py for the telescoping argument.
+# ---------------------------------------------------------------------------
+mean_accepted_length:
+  tolerance_rel: 1.0e-9
+  cases:
+    - {dataset: gsm8k,         proposer: eagle, rounds: 49612,  expected: 3.069721}
+    - {dataset: gsm8k,         proposer: ngram, rounds: 49848,  expected: 1.458874}
+    - {dataset: sharegpt,      proposer: eagle, rounds: 229457, expected: 3.332147}
+    - {dataset: sharegpt,      proposer: ngram, rounds: 225541, expected: 4.334486}
+    - {dataset: cnn,           proposer: eagle, rounds: 96644,  expected: 3.162410}
+    - {dataset: cnn,           proposer: ngram, rounds: 96856,  expected: 2.632842}
+    - {dataset: instructcoder, proposer: eagle, rounds: 125164, expected: 3.765364}
+    - {dataset: instructcoder, proposer: ngram, rounds: 130989, expected: 9.651789}
+
+# ---------------------------------------------------------------------------
+# First-position conditional acceptance. The shape difference between EAGLE and
+# n-gram is the whole reason a per-position model earns its keep.
+# ---------------------------------------------------------------------------
+alpha_first_position:
+  tolerance_abs: 0.002
+  cases:
+    - {dataset: gsm8k,         proposer: eagle, expected: 0.716}
+    - {dataset: sharegpt,      proposer: eagle, expected: 0.694}
+    - {dataset: cnn,           proposer: eagle, expected: 0.693}
+    - {dataset: instructcoder, proposer: eagle, expected: 0.717}
+    - {dataset: gsm8k,         proposer: ngram, expected: 0.157}
+    - {dataset: sharegpt,      proposer: ngram, expected: 0.348}
+    - {dataset: cnn,           proposer: ngram, expected: 0.299}
+    - {dataset: instructcoder, proposer: ngram, expected: 0.649}
+
+# ---------------------------------------------------------------------------
+# Signed error of the constant-alpha (geometric) model against measurement.
+#
+# The V1 spec asserts this model "systematically OVERestimates expected tokens, with
+# error compounding in k". Measured across ~900K verification rounds, that is false:
+#   - EAGLE: small error of BOTH signs (-6% to +14%)
+#   - n-gram: large NEGATIVE error (-19% to -71%) -- it badly UNDERestimates
+# See VALIDATION.md V-001.
+# ---------------------------------------------------------------------------
+geometric_model_signed_error:
+  tolerance_abs: 0.02
+  cases:
+    - {dataset: gsm8k,         proposer: eagle, expected: +0.140}
+    - {dataset: sharegpt,      proposer: eagle, expected: -0.021}
+    - {dataset: cnn,           proposer: eagle, expected: +0.029}
+    - {dataset: instructcoder, proposer: eagle, expected: -0.061}
+    - {dataset: gsm8k,         proposer: ngram, expected: -0.187}
+    - {dataset: sharegpt,      proposer: ngram, expected: -0.646}
+    - {dataset: cnn,           proposer: ngram, expected: -0.458}
+    - {dataset: instructcoder, proposer: ngram, expected: -0.705}
+
+# ---------------------------------------------------------------------------
+# Published point values from papers, independent of the traces above.
+# ---------------------------------------------------------------------------
+published_points:
+  eagle3_cumulative_k3:
+    source: eagle3-per-position
+    cumulative: [0.75, 0.55, 0.41]
+    expected_tokens: 2.71
+    tolerance_abs: 1.0e-9
+    note: >
+      Implies conditional alphas .750/.733/.745 -- nearly flat, so the constant-alpha
+      model is within 1% for EAGLE-3. This is the counter-example to the spec's premise.
+
+  speedbench_cross_domain:
+    source: speedbench-domains
+    mean_accepted_length: 2.77
+    by_domain: {code: 3.16, math: 3.12, rag: 3.11, multilingual: 3.07}
+    note: >
+      Sets DEFAULT_DOMAIN_SPREAD_REL. Our own cross-domain EAGLE spread on the
+      SpecDecode-Bench traces is 3.07-3.77 (mean 3.33, +/-11%), consistent with the
+      +/-15% default being appropriately conservative.

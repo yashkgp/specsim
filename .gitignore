@@ -15,3 +15,7 @@ build/
 
 # OMC operational state -- session artifacts, not project files
 .omc/
+
+# Per-run AWS resource manifests (run-local state; teardown.sh consumes these)
+scripts/aws/manifest-*.env
+scripts/aws/manifest-*.torn-down

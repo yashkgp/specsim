@@ -95,16 +95,25 @@ Built on macOS/arm64 with no GPU and, by explicit choice, no GPU spend. Conseque
 This is the spec's principle 3 ("never silently extrapolate to unmeasured hardware") taken
 to its logical end. The discipline is the selling point, not an apology.
 
-## D-007 — `profile/collect.py` and `acceptance_probe.py` are deferred, not stubbed
+## D-007 — the profile layer (superseded: now built)
 
-Both require a GPU. Writing them untested would produce exactly the "TODO-style
-placeholder" the spec forbids as fake completion. They are absent, and this entry records
-that they are the first thing to write when hardware exists.
+**Original decision.** `profile/collect.py` and `acceptance_probe.py` both require a GPU.
+Writing them untested would produce exactly the "TODO-style placeholder" the spec forbids
+as fake completion, so they were absent, and this entry recorded that they were the first
+thing to write when hardware existed.
 
-What *does* ship: `profile/db.py` (SQLite read/write, schema-versioned, fully testable
-offline) and `profile/import_literature.py`, which builds a ProfileDB from cited published
-numbers. The DB format is the one `collect.py` will write into, so the deferral is a
-missing producer, not a missing format.
+**Superseded 2026-08-24.** They are built, along with `profile/db.py`, `profile/fit.py`
+and `profile/backend.py` — written *before* renting anything, because at London
+p5.4xlarge rates (\$8.944/h) debugging a harness on the instance costs about 15c/minute.
+
+The original objection is answered by architecture rather than by waiting. Everything
+testable without CUDA sits behind `FakeBackend`, which synthesises step times from known
+ground-truth coefficients so the fit can be asserted to *recover* them. The part that
+genuinely cannot be tested here — talking to vLLM — is squeezed into two methods that use
+only the public `LLM.generate` API and a prefill-cancelling subtraction, never engine
+internals, so it survives point releases.
+
+Writing it first paid for itself twice before any instance existed; see D-013.
 
 ## D-008 — Scheduler replica: behavioural, not line-by-line
 
@@ -162,3 +171,27 @@ That is still a useful outcome and is not a failure to hide.
 the spec's promised `pip install specsim` is unavailable. The distribution is
 `specsim-vllm`; the import name, module paths and CLI stay `specsim`, so the spec's §1
 layout is unchanged.
+
+## D-013 — two defects found by building the harness before renting the GPU
+
+Both were found on synthetic data, and both would have produced confident, wrong numbers
+on real hardware.
+
+**Ordinary least squares gave 28% coverage for a nominal 90% interval.** Step-time noise
+is multiplicative — a percentage jitter, not a fixed number of microseconds — so absolute
+error scales with the step time, and across the sweep grid sigma spans about 16x between
+the smallest and largest operating point. OLS assumes one common variance, which makes the
+standard error on `c_kv` (estimated mostly from the long-context, high-error points) far
+too small. `profile/fit.py` now does two-pass weighted least squares with `w = 1/yhat^2`,
+which brings coverage to 88% against a nominal 90%.
+
+**Clock locking is a correctness requirement, not a time-saver.** It was originally
+adopted to skip per-point thermal settling and save about 23 minutes of metered time.
+Simulating a slow drift instead shows 90% intervals covering roughly 14% of the time —
+drift does not widen the error bars, it invalidates them. `UNLOCKED_CLOCK_CI_WIDENING`
+= 1.5 recovers only about a third of the shortfall. See the warning on that constant.
+
+A third, cheaper bug: the budget guard originally let a cut in one stage fall through to
+later ones, so a sweep could come home with the least valuable data (`rejection`) and a
+hole where more valuable data should be (`kv_blocks`). Stages are value-ordered, so a cut
+now stops the sweep and every remaining stage is reported as unmeasured.

@@ -75,6 +75,13 @@ files = ["src/specsim"]
 module = ["yaml.*"]
 ignore_missing_imports = true
 
+# GPU-only imports, deliberately absent from the dependency list. They are imported
+# inside functions in specsim.profile so that specsim stays importable on a laptop with
+# no CUDA -- which is where it is developed and where its whole test suite runs.
+[[tool.mypy.overrides]]
+module = ["vllm.*", "datasets.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"

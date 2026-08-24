@@ -85,6 +85,20 @@ UNLOCKED_CLOCK_CI_WIDENING = 1.5
 
 Per spec section 3.2. Applies to contributed DBs whose metadata reports
 ``clocks_locked = 0``.
+
+.. warning::
+   **This value is almost certainly far too small, and is kept only because the spec
+   names it.** Simulating a sweep with a slow thermal drift (a 0.4%-per-point random
+   walk, :class:`specsim.profile.backend.FakeBackend` with ``correlated_noise=True``)
+   drops 90% interval coverage to about 14%. Applying this 1.5x widening recovers only
+   ~34%; restoring 90% needs a factor near 5.
+
+   The 5 is model-dependent and is not asserted anywhere, but the direction is not in
+   doubt, and it is pinned by
+   ``test_unlocked_clock_widening_constant_is_not_sufficient_for_drift``. The operational
+   consequence is the useful part: **lock the clocks**. Clock locking is a correctness
+   requirement for the intervals, not merely a way to skip per-point thermal settling.
+   A DB collected without it should be treated as giving point estimates only.
 """
 
 

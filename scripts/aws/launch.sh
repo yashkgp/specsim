@@ -26,6 +26,10 @@ BUDGET_USD="${BUDGET_USD:-15.00}"      # sweep's own guard; below the $20 ceilin
 HARD_CAP_MIN="${HARD_CAP_MIN:-120}"    # 2.0 h => $17.89, still inside $20
 MODEL="${MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
 HF_SECRET_NAME="${HF_SECRET_NAME:-}"
+# Secrets Manager is region-scoped, and the secret need not live where the GPU does --
+# on-demand p5.4xlarge is London-only in the EU, while the token sits in Ireland. The
+# instance calls the eu-west-1 endpoint cross-region; only the ARN has to match.
+HF_SECRET_REGION="${HF_SECRET_REGION:-eu-west-1}"
 SPECSIM_REPO="${SPECSIM_REPO:-https://github.com/yashkgp/specsim.git}"
 
 if [[ -z "$HF_SECRET_NAME" && "$MODEL" == meta-llama/* ]]; then
@@ -73,7 +77,12 @@ record ROLE "$ROLE"
 
 SECRET_STMT=""
 if [[ -n "$HF_SECRET_NAME" ]]; then
-  SECRET_ARN=$(aws secretsmanager describe-secret --secret-id "$HF_SECRET_NAME" --query ARN)
+  SECRET_ARN=$(command aws --profile "$PROFILE" --region "$HF_SECRET_REGION" --output text \
+    secretsmanager describe-secret --secret-id "$HF_SECRET_NAME" --query ARN)
+  [[ -n "$SECRET_ARN" ]] || { echo "ERROR: secret $HF_SECRET_NAME not found in $HF_SECRET_REGION" >&2; exit 2; }
+  echo "  secret     : $SECRET_ARN"
+  echo "HF_SECRET=$HF_SECRET_NAME" >>"$MANIFEST"
+  echo "HF_SECRET_REGION=$HF_SECRET_REGION" >>"$MANIFEST"
   SECRET_STMT=",{\"Effect\":\"Allow\",\"Action\":\"secretsmanager:GetSecretValue\",
     \"Resource\":\"${SECRET_ARN}\"}"
 fi
@@ -119,14 +128,21 @@ if [ -n "$HF_SECRET_NAME" ]; then
   ( set +x
     umask 077
     mkdir -p "\$HF_HOME"
-    aws secretsmanager get-secret-value --region $REGION \
+    aws secretsmanager get-secret-value --region $HF_SECRET_REGION \
       --secret-id "$HF_SECRET_NAME" --query SecretString --output text \
       > "\$HF_HOME/token" 2>/dev/null
   )
   chmod 600 "\$HF_HOME/token"
-  [ -s "\$HF_HOME/token" ] || { echo "ERROR: HF token fetch returned empty"; \
-    aws s3 cp /var/log/specsim.log s3://${BUCKET}/ --region $REGION || true; \
-    shutdown -h now; }
+  if [ ! -s "\$HF_HOME/token" ]; then
+    echo "ERROR: HF token fetch returned empty -- check the instance role can read"
+    echo "       $HF_SECRET_NAME in $HF_SECRET_REGION. Aborting before wasting budget."
+    # Scrub on this path too: bailing out is exactly when a traceback is most likely,
+    # and an error-path upload bypassing the redaction was the original defect.
+    sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log \
+      > /opt/abort.log
+    aws s3 cp /opt/abort.log s3://${BUCKET}/ --region $REGION || true
+    shutdown -h now
+  fi
 fi
 
 python3 -m venv /opt/venv

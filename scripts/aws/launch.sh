@@ -107,10 +107,26 @@ nvidia-smi -lgc "\$MAXCLK" || echo "WARNING: could not lock clocks"
 export HOME=/root
 export HF_HOME=/opt/dlami/nvme/hf
 mkdir -p "\$HF_HOME"
+
+# Fetch the token with xtrace OFF and never put it in a variable or the environment.
+#
+# 'set -x' prints assignments *after* command substitution, so a plain
+# HF_TOKEN=\$(aws secretsmanager get-secret-value ...) writes the literal token into
+# /var/log/specsim.log -- which this script then uploads to S3. Writing straight to the
+# token file huggingface_hub reads keeps it out of the log, out of the environment, and
+# out of /proc/<pid>/environ.
 if [ -n "$HF_SECRET_NAME" ]; then
-  HF_TOKEN=\$(aws secretsmanager get-secret-value --region $REGION \
-    --secret-id "$HF_SECRET_NAME" --query SecretString --output text)
-  export HF_TOKEN
+  ( set +x
+    umask 077
+    mkdir -p "\$HF_HOME"
+    aws secretsmanager get-secret-value --region $REGION \
+      --secret-id "$HF_SECRET_NAME" --query SecretString --output text \
+      > "\$HF_HOME/token" 2>/dev/null
+  )
+  chmod 600 "\$HF_HOME/token"
+  [ -s "\$HF_HOME/token" ] || { echo "ERROR: HF token fetch returned empty"; \
+    aws s3 cp /var/log/specsim.log s3://${BUCKET}/ --region $REGION || true; \
+    shutdown -h now; }
 fi
 
 python3 -m venv /opt/venv
@@ -125,9 +141,16 @@ git clone --depth 1 $SPECSIM_REPO /opt/specsim
   --json-out /opt/profile-${RUN_ID}.json \
   --budget-usd $BUDGET_USD --hourly-usd $HOURLY_USD || echo "SWEEP FAILED"
 
+# Scrub before upload. The token should never reach the log given the fetch above, but
+# a stray 'hf_...' could still arrive via a library traceback or a vLLM debug line, and
+# this log lands in S3. Defence in depth, because the cost of being wrong is a live
+# credential in a bucket.
+sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log \
+  > /opt/specsim-${RUN_ID}.log
+
 aws s3 cp /opt/profile-${RUN_ID}.sqlite s3://${BUCKET}/ --region $REGION || true
 aws s3 cp /opt/profile-${RUN_ID}.json   s3://${BUCKET}/ --region $REGION || true
-aws s3 cp /var/log/specsim.log          s3://${BUCKET}/ --region $REGION || true
+aws s3 cp /opt/specsim-${RUN_ID}.log    s3://${BUCKET}/ --region $REGION || true
 shutdown -h now
 EOF
 

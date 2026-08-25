@@ -17,7 +17,11 @@ teardown_one() {
   [[ -f "$manifest" ]] || { echo "no such manifest: $manifest" >&2; return 1; }
   # shellcheck disable=SC1090
   source "$manifest"
-  local profile="${PROFILE:-prod}" region="${REGION:-eu-west-2}"
+  local profile="${PROFILE:-prod}"
+  # The instance and the bucket can be in different regions: p5 capacity dictated where
+  # the instance went, while the bucket stays put so one run means one bucket.
+  local region="${INSTANCE_REGION:-${REGION:-eu-west-2}}"
+  local bregion="${BUCKET_REGION:-$region}"
   local failed=0
   echo "=== tearing down ${RUN_ID:-unknown} (profile=$profile region=$region)"
 
@@ -70,23 +74,24 @@ teardown_one() {
 
   # 3. bucket last, so results can be pulled before cleanup if wanted.
   if [[ -n "${BUCKET:-}" ]]; then
-    if command aws --profile "$profile" --region "$region" \
+    if command aws --profile "$profile" --region "$bregion" \
          s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
       local n
-      n=$(command aws --profile "$profile" --region "$region" s3 ls "s3://$BUCKET/" \
+      n=$(command aws --profile "$profile" --region "$bregion" s3 ls "s3://$BUCKET/" \
             2>/dev/null | wc -l | tr -d ' ')
       if [[ "$n" != "0" ]]; then
         echo "  NOTE: $BUCKET holds $n object(s); download them before this deletes them:"
-        echo "        aws --profile $profile --region $region s3 sync s3://$BUCKET/ ./results/"
+        echo "        aws --profile $profile --region $bregion s3 sync s3://$BUCKET/ ./results/"
         if [[ "${FORCE:-0}" != "1" ]]; then
           echo "  SKIPPING bucket deletion. Re-run with FORCE=1 to delete anyway."
           failed=1
         fi
       fi
       if [[ "$n" == "0" || "${FORCE:-0}" == "1" ]]; then
-        command aws --profile "$profile" --region "$region" \
+        command aws --profile "$profile" --region "$bregion" \
           s3 rm "s3://$BUCKET/" --recursive >/dev/null 2>&1
-        if aws s3api delete-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
+        if command aws --profile "$profile" --region "$bregion" --output text \
+             s3api delete-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
           echo "  deleted bucket $BUCKET"
         else
           echo "  FAILED to delete bucket $BUCKET"; failed=1
@@ -111,20 +116,29 @@ teardown_one() {
   aws iam get-role --role-name "${ROLE:-none}" >/dev/null 2>&1 \
     && { echo "    role       : STILL EXISTS"; leftover=1; } \
     || echo "    role       : gone"
-  command aws --profile "$profile" --region "$region" s3api head-bucket \
+  command aws --profile "$profile" --region "$bregion" s3api head-bucket \
     --bucket "${BUCKET:-none}" >/dev/null 2>&1 \
     && { echo "    bucket     : STILL EXISTS"; leftover=1; } \
     || echo "    bucket     : gone"
 
   # Belt and braces: catch any specsim-tagged instance this manifest did not know about.
-  local stray
-  stray=$(aws ec2 describe-instances \
-    --filters "Name=tag:Project,Values=specsim" \
-              "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-    --query 'Reservations[].Instances[].InstanceId' 2>/dev/null)
-  if [[ -n "$stray" ]]; then
-    echo "    WARNING: other live specsim-tagged instances: $stray"
+  # Sweep every region a launch could have used, not just this run's -- a stray from an
+  # earlier attempt in another region is exactly what a single-region check would miss.
+  local stray_all=""
+  for r in ${SWEEP_REGIONS:-eu-west-2 ap-south-1 ap-northeast-1 sa-east-1 eu-west-1}; do
+    local stray
+    stray=$(command aws --profile "$profile" --region "$r" --output text \
+      ec2 describe-instances \
+      --filters "Name=tag:Project,Values=specsim" \
+                "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+      --query 'Reservations[].Instances[].InstanceId' 2>/dev/null)
+    [[ -n "$stray" ]] && stray_all="$stray_all $r:$stray"
+  done
+  if [[ -n "$stray_all" ]]; then
+    echo "    WARNING: live specsim-tagged instances:$stray_all"
     leftover=1
+  else
+    echo "    strays     : none in any candidate region"
   fi
 
   if (( failed || leftover )); then

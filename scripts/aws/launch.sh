@@ -19,11 +19,30 @@
 set -euo pipefail
 
 PROFILE="${AWS_PROFILE_NAME:-prod}"
-REGION="${AWS_REGION_NAME:-eu-west-2}"
+# Regions to try for the instance, cheapest first. p5.4xlarge on-demand exists only in
+# London, Mumbai, Jakarta, Tokyo and Sao Paulo; London had no capacity in any AZ, and
+# Capacity Blocks are unavailable on this account ("pending verification"), so the only
+# lever left is to try elsewhere. Sao Paulo is omitted by default at $11.56/h -- the run
+# would cost $18.38 of a $20 budget, leaving no margin.
+REGIONS="${REGIONS:-ap-south-1 ap-northeast-1 eu-west-2}"
+# The results bucket is created once and written cross-region, so it does not move when
+# the instance does. Keeps one bucket per run regardless of how many regions we try.
+BUCKET_REGION="${BUCKET_REGION:-eu-west-1}"
+REGION="$BUCKET_REGION"   # used for bucket + pricing lookups until an instance region is picked
 INSTANCE_TYPE="${INSTANCE_TYPE:-p5.4xlarge}"
-HOURLY_USD="${HOURLY_USD:-8.944}"
-BUDGET_USD="${BUDGET_USD:-15.00}"      # sweep's own guard; below the $20 ceiling
-HARD_CAP_MIN="${HARD_CAP_MIN:-120}"    # 2.0 h => $17.89, still inside $20
+CEILING_USD="${CEILING_USD:-18.00}"    # hard ceiling; $2 of a $20 budget held back
+# On-demand p5.4xlarge is priced very differently by region, so a single baked-in rate
+# would either overrun the ceiling in Sao Paulo or waste time in Mumbai. The rate is
+# resolved once capacity is found and passed to both the hard cap and BudgetGuard.
+region_hourly() {
+  case "$1" in
+    ap-south-1)     echo 8.256  ;;
+    ap-northeast-1) echo 8.600  ;;
+    eu-west-2)      echo 8.944  ;;
+    sa-east-1)      echo 11.558 ;;
+    *)              echo 12.000 ;;   # unknown region: assume dear, cap conservatively
+  esac
+}
 MODEL="${MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
 HF_SECRET_NAME="${HF_SECRET_NAME:-}"
 # Secrets Manager is region-scoped, and the secret need not live where the GPU does --
@@ -52,17 +71,17 @@ record() { echo "$1=$2" >>"$MANIFEST"; echo "  created $1 = $2"; }
 
 echo "run id     : $RUN_ID"
 echo "manifest   : $MANIFEST"
-echo "budget     : \$${BUDGET_USD} sweep guard, ${HARD_CAP_MIN} min hard cap"
+echo "ceiling    : \$${CEILING_USD} (rate and hard cap resolved per region below)"
 {
   echo "# specsim GPU sweep -- every resource below must be deleted by teardown.sh"
   echo "RUN_ID=$RUN_ID"
   echo "PROFILE=$PROFILE"
-  echo "REGION=$REGION"
+  echo "BUCKET_REGION=$BUCKET_REGION"
 } >"$MANIFEST"
 
 # --- results bucket -------------------------------------------------------------------
 aws s3api create-bucket --bucket "$BUCKET" \
-  --create-bucket-configuration "LocationConstraint=$REGION" >/dev/null
+  --create-bucket-configuration "LocationConstraint=$BUCKET_REGION" >/dev/null
 record BUCKET "$BUCKET"
 aws s3api put-public-access-block --bucket "$BUCKET" \
   --public-access-block-configuration \
@@ -98,8 +117,10 @@ aws iam add-role-to-instance-profile --instance-profile-name "$ROLE" --role-name
 echo "  waiting 15s for IAM propagation"; sleep 15
 
 # --- user data ------------------------------------------------------------------------
-USERDATA=$(mktemp)
-cat >"$USERDATA" <<EOF
+# A function, not a one-shot heredoc: it is re-rendered per candidate region so the S3
+# region baked into it is always correct.
+render_userdata() {
+cat <<EOF
 #!/bin/bash
 exec > >(tee /var/log/specsim.log) 2>&1
 set -x
@@ -140,7 +161,7 @@ if [ -n "$HF_SECRET_NAME" ]; then
     # and an error-path upload bypassing the redaction was the original defect.
     sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log \
       > /opt/abort.log
-    aws s3 cp /opt/abort.log s3://${BUCKET}/ --region $REGION || true
+    aws s3 cp /opt/abort.log s3://${BUCKET}/ --region $BUCKET_REGION || true
     shutdown -h now
   fi
 fi
@@ -164,30 +185,97 @@ git clone --depth 1 $SPECSIM_REPO /opt/specsim
 sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log \
   > /opt/specsim-${RUN_ID}.log
 
-aws s3 cp /opt/profile-${RUN_ID}.sqlite s3://${BUCKET}/ --region $REGION || true
-aws s3 cp /opt/profile-${RUN_ID}.json   s3://${BUCKET}/ --region $REGION || true
-aws s3 cp /opt/specsim-${RUN_ID}.log    s3://${BUCKET}/ --region $REGION || true
+aws s3 cp /opt/profile-${RUN_ID}.sqlite s3://${BUCKET}/ --region $BUCKET_REGION || true
+aws s3 cp /opt/profile-${RUN_ID}.json   s3://${BUCKET}/ --region $BUCKET_REGION || true
+aws s3 cp /opt/specsim-${RUN_ID}.log    s3://${BUCKET}/ --region $BUCKET_REGION || true
 shutdown -h now
 EOF
+}
 
-# --- launch ---------------------------------------------------------------------------
-AMI=$(aws ssm get-parameter --name \
-  /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id \
-  --query Parameter.Value 2>/dev/null || echo "ami-02a22b9a64e7f5df8")
-SUBNET=$(aws ec2 describe-subnets \
-  --filters "Name=default-for-az,Values=true" \
-  --query 'Subnets[0].SubnetId')
+# --- launch: try each region, and every AZ within it ----------------------------------
+# p5.4xlarge is scarce. On 2026-08-25 all 8 AZs that support it across Mumbai, Tokyo,
+# London and Sao Paulo returned InsufficientInstanceCapacity simultaneously, and Capacity
+# Blocks are unavailable on this account. WAIT_MIN>0 polls instead of giving up: nothing
+# is billed while waiting, and the created IAM role and bucket cost nothing to hold.
+WAIT_MIN="${WAIT_MIN:-0}"
+POLL_SEC="${POLL_SEC:-300}"
+DEADLINE=$(( $(date +%s) + WAIT_MIN * 60 ))
+ATTEMPT=0
 
-echo "  ami $AMI  subnet $SUBNET"
-INSTANCE=$(aws ec2 run-instances \
-  --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --subnet-id "$SUBNET" \
-  --iam-instance-profile "Name=$ROLE" \
-  --instance-initiated-shutdown-behavior terminate \
-  --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=300,VolumeType=gp3,DeleteOnTermination=true}' \
-  --user-data "file://$USERDATA" \
-  --tag-specifications \
-    "ResourceType=instance,Tags=[{Key=Name,Value=$NAME},{Key=Project,Value=specsim},{Key=Owner,Value=yash},{Key=Stack,Value=$STACK},{Key=AutoTerminate,Value=true}]" \
-  --query 'Instances[0].InstanceId')
+INSTANCE=""
+INSTANCE_REGION=""
+while :; do
+ATTEMPT=$((ATTEMPT + 1))
+[[ $WAIT_MIN -gt 0 ]] && echo "attempt $ATTEMPT ($(date -u +%H:%M:%SZ))"
+for TRY_REGION in $REGIONS; do
+  echo "region $TRY_REGION"
+  AMI=$(command aws --profile "$PROFILE" --region "$TRY_REGION" --output text \
+    ssm get-parameter --name \
+    /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id \
+    --query Parameter.Value 2>/dev/null)
+  if [[ -z "$AMI" || "$AMI" == "None" ]]; then
+    echo "  no DLAMI published in $TRY_REGION, skipping"; continue
+  fi
+
+  # Rate and cap are per-region, and user-data is regenerated so both land inside it.
+  HOURLY_USD=$(region_hourly "$TRY_REGION")
+  HARD_CAP_MIN=$(awk -v c="$CEILING_USD" -v h="$HOURLY_USD" 'BEGIN{printf "%d", (c/h)*60}')
+  BUDGET_USD=$(awk -v c="$CEILING_USD" 'BEGIN{printf "%.2f", c*0.85}')
+  echo "  \$$HOURLY_USD/h -> hard cap ${HARD_CAP_MIN} min (\$$CEILING_USD), sweep guard \$$BUDGET_USD"
+  USERDATA=$(mktemp)
+  render_userdata >"$USERDATA"
+
+  SUBNETS=$(command aws --profile "$PROFILE" --region "$TRY_REGION" --output text \
+    ec2 describe-subnets --filters "Name=default-for-az,Values=true" \
+    --query 'Subnets[].SubnetId')
+  echo "  ami $AMI  subnets: $SUBNETS"
+
+  for SUBNET in $SUBNETS; do
+    set +e
+    OUT=$(command aws --profile "$PROFILE" --region "$TRY_REGION" --output text \
+      ec2 run-instances \
+      --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --subnet-id "$SUBNET" \
+      --iam-instance-profile "Name=$ROLE" \
+      --instance-initiated-shutdown-behavior terminate \
+      --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=300,VolumeType=gp3,DeleteOnTermination=true}' \
+      --user-data "file://$USERDATA" \
+      --tag-specifications \
+        "ResourceType=instance,Tags=[{Key=Name,Value=$NAME},{Key=Project,Value=specsim},{Key=Owner,Value=yash},{Key=Stack,Value=$STACK},{Key=AutoTerminate,Value=true}]" \
+      --query 'Instances[0].InstanceId' 2>&1)
+    rc=$?
+    set -e
+    if [[ $rc -eq 0 && "$OUT" == i-* ]]; then
+      INSTANCE="$OUT"; INSTANCE_REGION="$TRY_REGION"
+      echo "  capacity found: $SUBNET"
+      break
+    fi
+    if [[ "$OUT" == *InsufficientInstanceCapacity* ]]; then
+      echo "  no capacity in $SUBNET"
+    else
+      # Collapse newlines rather than head -1: the useful line is often not the first,
+      # and two Tokyo AZs previously reported a blank reason because of that.
+      echo "  failed in $SUBNET: $(echo "$OUT" | tr '\n' ' ' | tr -s ' ' | cut -c1-200)" >&2
+    fi
+  done
+  rm -f "$USERDATA"
+  [[ -n "$INSTANCE" ]] && break
+done
+[[ -n "$INSTANCE" ]] && break
+if [[ $WAIT_MIN -le 0 ]] || [[ $(date +%s) -ge $DEADLINE ]]; then break; fi
+echo "  no capacity anywhere; sleeping ${POLL_SEC}s ($(( (DEADLINE - $(date +%s)) / 60 )) min left)"
+sleep "$POLL_SEC"
+done
+
+if [[ -z "$INSTANCE" ]]; then
+  echo >&2
+  echo "ERROR: no $INSTANCE_TYPE capacity in any AZ of: $REGIONS" >&2
+  echo "Tear down what was created:  $(dirname "$0")/teardown.sh $MANIFEST" >&2
+  echo "Nothing was billed -- no instance ever started." >&2
+  echo "Retry with WAIT_MIN=180 to poll every 5 min for three hours." >&2
+  exit 1
+fi
+record INSTANCE_REGION "$INSTANCE_REGION"
+record HOURLY_USD "$HOURLY_USD"
 record INSTANCE "$INSTANCE"
 rm -f "$USERDATA"
 

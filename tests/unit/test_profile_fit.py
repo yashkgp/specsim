@@ -17,6 +17,7 @@ from specsim.profile.backend import FakeBackend
 from specsim.profile.db import StepSample
 from specsim.profile.fit import (
     FitError,
+    back_out_efficiencies,
     evaluate_holdout,
     fit_linear_step_model,
 )
@@ -301,3 +302,32 @@ def test_every_specsim_kv_dtype_maps_to_something_vllm_accepts():
     # The KV dtypes the sweep actually uses must be covered.
     for used in ("bf16", "fp8"):
         assert used in VLLM_KV_CACHE_DTYPE
+
+
+def test_backing_out_an_impossible_efficiency_is_refused():
+    """Nothing achieves more than peak, so >1 must raise rather than be reported.
+
+    This is not hypothetical. c_compute fitted on decode-only points from the real L40S
+    sweep implied 471 TFLOPS on a card whose dense bf16 peak is 181. Decode is
+    memory-bound: the GEMM hides behind the weight read, so the additive roofline's
+    c_compute is an effective marginal cost per token rather than the FLOPs-derived
+    tensor-core term. Reported unguarded, it would have gone into VALIDATION.md as an
+    efficiency above 100%.
+    """
+    fit = fit_linear_step_model(_samples(noise_rel=0.0), device_name="h100_sxm")
+    with pytest.raises(FitError, match="physically impossible"):
+        back_out_efficiencies(
+            fit,
+            derived_c_fixed=fit.model.c_fixed.mean,
+            derived_c_kv=fit.model.c_kv.mean,
+            # Twice the fitted value -> implies 2x peak.
+            derived_c_compute=fit.model.c_compute.mean * 2.0,
+        )
+    # A physically possible set still comes back.
+    out = back_out_efficiencies(
+        fit,
+        derived_c_fixed=fit.model.c_fixed.mean * 0.9,
+        derived_c_kv=fit.model.c_kv.mean * 0.8,
+        derived_c_compute=fit.model.c_compute.mean * 0.7,
+    )
+    assert [round(c.measured, 2) for c in out] == [0.9, 0.8, 0.7]

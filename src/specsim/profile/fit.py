@@ -347,5 +347,24 @@ def back_out_efficiencies(
     ):
         if measured <= 0:
             continue
-        out.append(EfficiencyComparison(name=name, literature=lit, measured=derived / measured))
+        efficiency = derived / measured
+        if efficiency > 1.0:
+            # Nothing achieves more than peak. An efficiency above 1 means the fitted
+            # coefficient is not measuring the thing this constant describes, and
+            # reporting it would put an impossible number into VALIDATION.md.
+            #
+            # The real case that produced this: c_compute fitted on decode-only points
+            # implied 471 TFLOPS on a 181 TFLOPS card. At decode the step is
+            # memory-bound, so GEMM time hides behind the weight read; the additive
+            # roofline's c_compute is then an *effective marginal* cost per token, not
+            # the FLOPs-derived tensor-core term. Prefill points, where compute genuinely
+            # dominates, gave 172 TFLOPS -- 95% of dense peak (D-019).
+            raise FitError(
+                f"{name} backs out to {efficiency:.2f}, above 1.0, which is physically "
+                f"impossible: derived {derived:.4e} vs measured {measured:.4e}. Either "
+                f"the device's peak in hw/devices is wrong (check dense vs with-sparsity) "
+                f"or this coefficient does not measure what the constant describes -- "
+                f"c_compute fitted on memory-bound decode points does not."
+            )
+        out.append(EfficiencyComparison(name=name, literature=lit, measured=efficiency))
     return out

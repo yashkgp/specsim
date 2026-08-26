@@ -6,9 +6,18 @@ hbm_capacity_bytes: 48305180672      # 46068 MiB GDDR6 with ECC
 hbm_bandwidth_bytes_s: 864e9
 l2_bytes: 100663296                  # 96 MB
 peak_flops:
-  bf16: 362.05e12
-  fp16: 362.05e12
-  fp8: 733.0e12
+  # Dense, matching every other device file. NVIDIA's headline L40S figures -- 362.05
+  # TFLOPS BF16 and 733 TFLOPS FP8 -- are the *with-sparsity* numbers, and this file
+  # previously carried them while h100_sxm.yaml carried dense, so cross-device roofline
+  # bounds were wrong by 2x in one direction only.
+  #
+  # Dense checks out three ways: 142 SMs x 512 FLOP/clk x 2.52 GHz boost = 183 TFLOPS;
+  # NVIDIA's own dense spec is 181.05; and a measured prefill GEMM on this card reached
+  # 172 TFLOPS (chunk=8192, 765.1 ms, self-measured 2026-08-26), which is 95% of dense
+  # and an implausible 47% of the sparse figure. See DECISIONS.md D-019.
+  bf16: 181.05e12
+  fp16: 181.05e12
+  fp8: 366.5e12
 nvlink_domain_size: 1
 nvlink_bw_bytes_s: 0.0
 pcie_bw_bytes_s: 32e9                # PCIe Gen4 x16, per direction

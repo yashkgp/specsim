@@ -125,7 +125,10 @@ teardown_one() {
   # Sweep every region a launch could have used, not just this run's -- a stray from an
   # earlier attempt in another region is exactly what a single-region check would miss.
   local stray_all=""
-  for r in ${SWEEP_REGIONS:-eu-west-2 ap-south-1 ap-northeast-1 sa-east-1 eu-west-1}; do
+  # Must list every region launch.sh can reach. A region missing here is a stray this
+  # check reports as clean, which is worse than not checking at all.
+  for r in ${SWEEP_REGIONS:-us-east-1 us-east-2 us-west-2 eu-west-2 ap-south-1 \
+                            ap-northeast-1 sa-east-1 eu-west-1}; do
     local stray
     stray=$(command aws --profile "$profile" --region "$r" --output text \
       ec2 describe-instances \

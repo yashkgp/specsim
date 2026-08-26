@@ -19,28 +19,60 @@
 set -euo pipefail
 
 PROFILE="${AWS_PROFILE_NAME:-prod}"
-# Regions to try for the instance, cheapest first. p5.4xlarge on-demand exists only in
-# London, Mumbai, Jakarta, Tokyo and Sao Paulo; London had no capacity in any AZ, and
-# Capacity Blocks are unavailable on this account ("pending verification"), so the only
-# lever left is to try elsewhere. Sao Paulo is omitted by default at $11.56/h -- the run
-# would cost $18.38 of a $20 budget, leaving no margin.
-REGIONS="${REGIONS:-ap-south-1 ap-northeast-1 eu-west-2}"
+# Regions to try, cheapest and largest pool first.
+#
+# The US regions are both cheaper and far bigger: p5.4xlarge is offered in 13 AZs across
+# us-east-1 (6), us-west-2 (4) and us-east-2 (3) at $6.88/h, against 8 AZs in
+# Asia/Europe at $8.26-$8.94. An earlier version of this script only tried the
+# non-US regions -- that was simply a mistake, not a constraint. The role name is
+# The assumed-role name carried a region hint that read like a boundary, but a DryRun in
+# us-east-1 returns "would have succeeded", and the on-demand P quota there is 768 vCPUs
+# against the 16 a p5.4xlarge needs. Nothing about this account is EU-scoped.
+#
+# Sao Paulo stays out by default at $11.56/h: the run would cost $18.38 of a $20 budget.
+REGIONS="${REGIONS:-us-east-1 us-west-2 us-east-2 ap-south-1 ap-northeast-1 eu-west-2}"
 # The results bucket is created once and written cross-region, so it does not move when
 # the instance does. Keeps one bucket per run regardless of how many regions we try.
 BUCKET_REGION="${BUCKET_REGION:-eu-west-1}"
 REGION="$BUCKET_REGION"   # used for bucket + pricing lookups until an instance region is picked
-INSTANCE_TYPE="${INSTANCE_TYPE:-p5.4xlarge}"
+# Instance types to try, in preference order. H100 first because the whole point of the
+# sweep is a self-measured cross-check against SpecDecode-Bench's published H100
+# coefficients (CITATIONS.md `specdecode-bench`) -- that comparison only means anything on
+# the same silicon.
+#
+# g6e.2xlarge (1x L40S 48GB) is the fallback, and it is a real result rather than a
+# consolation prize: `l40s` is already in specsim's device list as datasheet-only, so a
+# sweep there converts VALIDATION.md's "every non-H100 device is datasheet-only" into a
+# measured entry. What it cannot do is validate the H100 efficiency factors, so the two
+# outcomes are recorded differently. 8 vCPU rather than g6e.xlarge's 4: vLLM's startup is
+# CPU-bound and 4 cores makes model loading slow enough to eat the budget.
+INSTANCE_TYPES="${INSTANCE_TYPES:-p5.4xlarge g6e.2xlarge}"
 CEILING_USD="${CEILING_USD:-18.00}"    # hard ceiling; $2 of a $20 budget held back
-# On-demand p5.4xlarge is priced very differently by region, so a single baked-in rate
-# would either overrun the ceiling in Sao Paulo or waste time in Mumbai. The rate is
-# resolved once capacity is found and passed to both the hard cap and BudgetGuard.
-region_hourly() {
+
+# specsim's device name for each instance type. Wrong device = wrong datasheet peaks =
+# meaningless efficiency factors, so this mapping is load-bearing, not cosmetic.
+type_device() {
   case "$1" in
-    ap-south-1)     echo 8.256  ;;
-    ap-northeast-1) echo 8.600  ;;
-    eu-west-2)      echo 8.944  ;;
-    sa-east-1)      echo 11.558 ;;
-    *)              echo 12.000 ;;   # unknown region: assume dear, cap conservatively
+    p5.4xlarge)  echo h100_sxm ;;
+    g6e.*)       echo l40s     ;;
+    *)           echo ""       ;;      # refuse rather than guess
+  esac
+}
+
+# On-demand rates vary by both type and region, so a single baked-in number would either
+# overrun the ceiling in Sao Paulo or waste an hour of budget in Mumbai. Resolved once
+# capacity is found, then passed to the hard cap and to BudgetGuard.
+# Verified against the Pricing API on 2026-08-26.
+rate_for() {
+  case "$1:$2" in
+    p5.4xlarge:us-*)        echo 6.880  ;;
+    p5.4xlarge:ap-south-1)  echo 8.256  ;;
+    p5.4xlarge:ap-northeast-1) echo 8.600 ;;
+    p5.4xlarge:eu-west-2)   echo 8.944  ;;
+    p5.4xlarge:sa-east-1)   echo 11.558 ;;
+    g6e.2xlarge:us-*)       echo 2.242  ;;
+    g6e.xlarge:us-*)        echo 1.861  ;;
+    *)                      echo ""     ;;   # unpriced: refuse, do not guess cheap
   esac
 }
 MODEL="${MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
@@ -173,7 +205,7 @@ git clone --depth 1 $SPECSIM_REPO /opt/specsim
 /opt/venv/bin/pip install -q -e /opt/specsim
 
 /opt/venv/bin/python -m specsim.profile \
-  --model "$MODEL" --device h100_sxm \
+  --model "$MODEL" --device $DEVICE \
   --db /opt/profile-${RUN_ID}.sqlite \
   --json-out /opt/profile-${RUN_ID}.json \
   --budget-usd $BUDGET_USD --hourly-usd $HOURLY_USD || echo "SWEEP FAILED"
@@ -204,10 +236,26 @@ ATTEMPT=0
 
 INSTANCE=""
 INSTANCE_REGION=""
+INSTANCE_TYPE=""
+DEVICE=""
 while :; do
 ATTEMPT=$((ATTEMPT + 1))
 [[ $WAIT_MIN -gt 0 ]] && echo "attempt $ATTEMPT ($(date -u +%H:%M:%SZ))"
+# Type-major, not region-major: exhaust every region for the H100 before settling for the
+# L40S. A region-major loop would take an L40S in us-east-1 while H100 capacity sat free
+# in us-west-2, which inverts the whole point of the preference order.
+for TRY_TYPE in $INSTANCE_TYPES; do
+TRY_DEVICE=$(type_device "$TRY_TYPE")
+if [[ -z "$TRY_DEVICE" ]]; then
+  echo "no specsim device mapping for $TRY_TYPE -- skipping rather than guessing" >&2
+  continue
+fi
+echo "=== $TRY_TYPE (specsim device: $TRY_DEVICE)"
 for TRY_REGION in $REGIONS; do
+  HOURLY_USD=$(rate_for "$TRY_TYPE" "$TRY_REGION")
+  if [[ -z "$HOURLY_USD" ]]; then
+    echo "region $TRY_REGION: no verified rate for $TRY_TYPE, skipping" ; continue
+  fi
   echo "region $TRY_REGION"
   AMI=$(command aws --profile "$PROFILE" --region "$TRY_REGION" --output text \
     ssm get-parameter --name \
@@ -217,8 +265,9 @@ for TRY_REGION in $REGIONS; do
     echo "  no DLAMI published in $TRY_REGION, skipping"; continue
   fi
 
-  # Rate and cap are per-region, and user-data is regenerated so both land inside it.
-  HOURLY_USD=$(region_hourly "$TRY_REGION")
+  # Rate and cap are per (type, region), and user-data is regenerated so the rate, the
+  # device name and the S3 region baked into it always match where this attempt is going.
+  DEVICE="$TRY_DEVICE"
   HARD_CAP_MIN=$(awk -v c="$CEILING_USD" -v h="$HOURLY_USD" 'BEGIN{printf "%d", (c/h)*60}')
   BUDGET_USD=$(awk -v c="$CEILING_USD" 'BEGIN{printf "%.2f", c*0.85}')
   echo "  \$$HOURLY_USD/h -> hard cap ${HARD_CAP_MIN} min (\$$CEILING_USD), sweep guard \$$BUDGET_USD"
@@ -234,7 +283,7 @@ for TRY_REGION in $REGIONS; do
     set +e
     OUT=$(command aws --profile "$PROFILE" --region "$TRY_REGION" --output text \
       ec2 run-instances \
-      --image-id "$AMI" --instance-type "$INSTANCE_TYPE" --subnet-id "$SUBNET" \
+      --image-id "$AMI" --instance-type "$TRY_TYPE" --subnet-id "$SUBNET" \
       --iam-instance-profile "Name=$ROLE" \
       --instance-initiated-shutdown-behavior terminate \
       --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=300,VolumeType=gp3,DeleteOnTermination=true}' \
@@ -246,6 +295,7 @@ for TRY_REGION in $REGIONS; do
     set -e
     if [[ $rc -eq 0 && "$OUT" == i-* ]]; then
       INSTANCE="$OUT"; INSTANCE_REGION="$TRY_REGION"
+      INSTANCE_TYPE="$TRY_TYPE"; DEVICE="$TRY_DEVICE"
       echo "  capacity found: $SUBNET"
       break
     fi
@@ -261,6 +311,8 @@ for TRY_REGION in $REGIONS; do
   [[ -n "$INSTANCE" ]] && break
 done
 [[ -n "$INSTANCE" ]] && break
+done
+[[ -n "$INSTANCE" ]] && break
 if [[ $WAIT_MIN -le 0 ]] || [[ $(date +%s) -ge $DEADLINE ]]; then break; fi
 echo "  no capacity anywhere; sleeping ${POLL_SEC}s ($(( (DEADLINE - $(date +%s)) / 60 )) min left)"
 sleep "$POLL_SEC"
@@ -268,21 +320,30 @@ done
 
 if [[ -z "$INSTANCE" ]]; then
   echo >&2
-  echo "ERROR: no $INSTANCE_TYPE capacity in any AZ of: $REGIONS" >&2
+  echo "ERROR: no capacity for any of [$INSTANCE_TYPES] in any AZ of: $REGIONS" >&2
   echo "Tear down what was created:  $(dirname "$0")/teardown.sh $MANIFEST" >&2
   echo "Nothing was billed -- no instance ever started." >&2
   echo "Retry with WAIT_MIN=180 to poll every 5 min for three hours." >&2
   exit 1
 fi
 record INSTANCE_REGION "$INSTANCE_REGION"
+record INSTANCE_TYPE "$INSTANCE_TYPE"
+record DEVICE "$DEVICE"
 record HOURLY_USD "$HOURLY_USD"
 record INSTANCE "$INSTANCE"
 rm -f "$USERDATA"
 
 echo
-echo "launched $INSTANCE as '$NAME'"
+echo "launched $INSTANCE as '$NAME' -- $INSTANCE_TYPE in $INSTANCE_REGION"
+echo "device   : $DEVICE at \$$HOURLY_USD/h"
+if [[ "$DEVICE" != "h100_sxm" ]]; then
+  echo "NOTE     : this is the fallback device. It gives self-measured coefficients for"
+  echo "           '$DEVICE', which specsim currently has as datasheet-only -- but it"
+  echo "           cannot cross-check the H100 efficiency factors, which is the primary"
+  echo "           result. Record it as such in VALIDATION.md."
+fi
 echo "results  : s3://${BUCKET}/"
-echo "watch    : aws --profile $PROFILE --region $REGION ec2 describe-instances \\"
+echo "watch    : aws --profile $PROFILE --region $INSTANCE_REGION ec2 describe-instances \\"
 echo "             --instance-ids $INSTANCE --query 'Reservations[].Instances[].State.Name'"
 echo
 echo "WHEN DONE, RUN:  $(dirname "$0")/teardown.sh $MANIFEST"

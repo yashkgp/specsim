@@ -1,9 +1,10 @@
 """The ProfileDB: where self-measured numbers live.
 
-specsim v0.1 ships with this table empty (DECISIONS.md D-006). Every coefficient in
-:mod:`specsim.constants` traces to a datasheet or someone else's published fit, and
-:class:`specsim.types.Provenance.SELF_MEASURED` exists but is unused. This module is the
-format that changes that.
+specsim ships exactly one of these -- an L40S sweep, in ``validate/self_measured/``,
+reachable from code via :func:`bundled_profile_dbs`. It is the whole of specsim's
+:class:`specsim.types.Provenance.SELF_MEASURED` tier. Every coefficient in
+:mod:`specsim.constants` still traces to a datasheet or someone else's published fit,
+because the device that got measured is not the H100 those constants describe (D-014).
 
 Two design commitments, both of which exist because the producer runs on a metered GPU:
 
@@ -34,6 +35,21 @@ SCHEMA_VERSION = 1
 """Must match ``[tool.specsim] profiledb_schema_version`` in pyproject.toml."""
 
 SampleKind = Literal["decode", "prefill", "verify"]
+
+SELF_MEASURED_DIR = Path(__file__).parents[1] / "validate" / "self_measured"
+"""Where the ProfileDBs specsim measured itself live, inside the installed package.
+
+Bundled rather than left in the repo root so that ``pip install specsim-vllm`` and a git
+checkout agree about what has been measured. A user who cannot open the evidence cannot
+audit the claim, and a provenance tier nobody can inspect is a badge, not a fact.
+"""
+
+
+def bundled_profile_dbs() -> list[Path]:
+    """Every self-measured ProfileDB shipped with this specsim, sorted by filename."""
+    if not SELF_MEASURED_DIR.is_dir():
+        return []
+    return sorted(SELF_MEASURED_DIR.glob("*.sqlite"))
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (

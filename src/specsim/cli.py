@@ -214,6 +214,7 @@ def curve_cmd(
 def info_cmd() -> None:
     """What specsim knows, and how much of it is measured."""
     from specsim.cost.analytic import CALIBRATED_DEVICE
+    from specsim.profile.db import ProfileDB, bundled_profile_dbs
 
     click.echo(f"specsim {__version__}  (replicates vLLM {REPLICATES_VLLM})")
     click.echo("")
@@ -230,8 +231,30 @@ def info_cmd() -> None:
     for name in TRACE_DATASETS:
         click.echo(f"  {name}  (eagle, ngram)")
     click.echo("")
+    click.echo("Self-measured profile DBs (Provenance.SELF_MEASURED):")
+    dbs = bundled_profile_dbs()
+    if not dbs:
+        click.echo("  none")
+    for path in dbs:
+        click.echo(f"  {path.name}")
+        with ProfileDB.open(path) as db:
+            for run in db.runs():
+                clocks = "clocks locked" if run.clocks_locked else "CLOCKS UNLOCKED"
+                click.echo(
+                    f"    {run.gpu_name or run.device} / {run.model_hf_id} / "
+                    f"vLLM {run.vllm_version} / {clocks}"
+                )
+                click.echo(
+                    f"    {len(db.step_samples(run.run_id))} step samples, "
+                    f"measured {run.started_utc[:10]}"
+                )
+    click.echo("")
+    # The distinction the provenance axis exists to preserve. Only one device was ever
+    # measured here, and it is not the one the shipped operator model describes -- so a
+    # bare "has self-measured data" line would be true and still mislead.
     click.echo(
-        "No self-measured data: specsim v0.1 has an empty SELF_MEASURED provenance tier.\n"
+        f"The {CALIBRATED_DEVICE} operator model is NOT self-measured: it is fitted to\n"
+        "published third-party numbers. No H100 was obtainable (DECISIONS.md D-014).\n"
         "See VALIDATION.md and CITATIONS.md."
     )
 
@@ -242,8 +265,21 @@ def validate_cmd(golden: str | None) -> None:
     """Check specsim against published third-party measurements."""
     import subprocess
 
+    # The validation suite is tests, and tests are not shipped in the wheel -- so for a
+    # `pip install specsim-vllm` user this directory does not exist. Saying so beats
+    # handing pytest a path that is not there and surfacing its "file or directory not
+    # found" as though specsim had failed a check.
     root = Path(__file__).parents[2]
-    args = [sys.executable, "-m", "pytest", str(root / "tests" / "validation"), "-v"]
+    suite = root / "tests" / "validation"
+    if not suite.is_dir():
+        raise click.ClickException(
+            "the validation suite is not part of the installed package -- it asserts "
+            "against third-party data fetched at run time, so it lives in the "
+            "repository. Reproduce it with:\n"
+            "  git clone https://github.com/yashkgp/specsim && cd specsim\n"
+            "  uv pip install -e '.[dev]' && uv run pytest tests/validation -v"
+        )
+    args = [sys.executable, "-m", "pytest", str(suite), "-v"]
     if golden:
         click.echo(f"(golden override {golden!r} is not yet wired; using bundled set)")
     raise SystemExit(subprocess.call(args, cwd=root))

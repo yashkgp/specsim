@@ -13,7 +13,7 @@ Every number it prints carries a 90% interval and two tags saying how it was der
 whose measurement backs it. On hardware it has no calibration for, it refuses instead of
 guessing.
 
-Real output, not a mock-up — reproduce it with the command above the block:
+Real output, pasted from the binary — run the command yourself and diff it:
 
 ```console
 $ specsim advise --model meta-llama/Llama-3.1-8B-Instruct --gpus 1 --device h100_sxm \
@@ -30,17 +30,14 @@ Top config (TPOT p90 = 4.0 ± 0.4 ms, $0.25/M tok, 100% SLO goodput)   [INTERPOL
   Draft length collapses under load — paste the table, don't pick one k:
     "num_speculative_tokens_per_batch_size": [[1,15,4],[16,63,3],[64,64,2]]
 
-  ⚠ this table is ignored when --data-parallel-size > 1 (vLLM falls back to the static
-    num_speculative_tokens)
-  ⚠ crossover: speculation still pays at every concurrency examined, but the best draft
-    length drops to 1 at B=256 -- lower k rather than switching off
+  ⚠ this table is ignored when --data-parallel-size > 1 (vLLM falls back to the static num_speculative_tokens)
+  ⚠ crossover: speculation still pays at every concurrency examined, but the best draft length drops to 1 at B=256 -- lower k rather than switching off
 
 Run this:
   vllm serve meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 1 \
     --max-num-seqs 64 --max-num-batched-tokens 512 --gpu-memory-utilization 0.9 \
     --kv-cache-dtype fp8 \
-    --speculative-config '{"method":"eagle3","num_speculative_tokens":2,
-                           "num_speculative_tokens_per_batch_size":[[1,15,4],[16,63,3],[64,64,2]]}'
+    --speculative-config '{"method":"eagle3","num_speculative_tokens":2,"num_speculative_tokens_per_batch_size":[[1,15,4],[16,63,3],[64,64,2]]}'
 
 (144 candidates -> 0 rejected on memory, 0 on an analytic SLO bound, 144 survive (100.0%); searched in 0.91s)
 
@@ -50,7 +47,7 @@ Diff vs your current flags:
   +max-num-batched-tokens 512
   +gpu-memory-utilization 0.9
   +kv-cache-dtype fp8
-  +speculative-config {"method":"eagle3",...}
+  +speculative-config {"method":"eagle3","num_speculative_tokens":2,"num_speculative_tokens_per_batch_size":[[1,15,4],[16,63,3],[64,64,2]]}
 ```
 
 Note what that last warning does *not* say. specsim will not tell you to switch

@@ -343,3 +343,42 @@ Two things this is and is not:
 Worth recording how it was found: the factor-of-two disagreement between 386,736 and the
 model's 183k reading was the *signal* that the dtype was wrong, not noise to be explained
 away. Chasing it produced both D-017 and this number.
+
+## D-019 — what the L40S sweep actually established
+
+Run 8 returned a complete ProfileDB: 30 fit points, 9 holdout, 15 prefill, 11 verify, for
+about $0.60 of metered time. Four results, in descending order of how much they change what
+specsim may claim.
+
+**1. The roofline decomposition holds on a device it was never calibrated on.** Held-out
+MAPE 2.00% across a 25x range of batch and an 800x range of KV, with 9/9 interval coverage.
+This is about specsim's *model*, not its constants, and it is the strongest evidence in the
+repo that the three-term decomposition is physical rather than merely flexible.
+
+**2. The efficiency factors do not transfer, and not uniformly.** `HBM_KV_READ_EFFICIENCY`
+is 0.996 on H100 and 0.764 measured here — a 30% error in the term that dominates
+long-context decode. But `HBM_WEIGHT_READ_EFFICIENCY` goes the *other* way, 0.815 to 0.920.
+A single scalar "this device is x% of an H100" correction would be wrong in both directions
+at once. `constants.py` always said applying these off-device was extrapolation; this is
+the first measurement of how far off.
+
+**3. `c_compute` fitted on decode points is not the tensor-core term.** Backing it out gave
+471 TFLOPS on a 181 TFLOPS card. Decode is memory-bound, so GEMM time hides behind the
+weight read and the additive model's token-linear coefficient becomes an effective marginal
+cost rather than a FLOPs-derived one. The fit signalled this honestly — the interval spans a
+factor of two — but nothing stopped the impossible number being reported, so
+`back_out_efficiencies` now refuses any efficiency above 1.0. The compute term has to come
+from prefill, where compute is not hidden; there it gives 150–210 TFLOPS against a 181
+TFLOPS peak.
+
+**4. `l40s.yaml` carried NVIDIA's with-sparsity FLOPS.** 362.05e12 where every other device
+file uses dense, and `h100_sxm.yaml` even documents the trap. Corrected to 181.05e12,
+confirmed three independent ways: 142 SMs × 512 FLOP/clk × 2.52 GHz = 183 TFLOPS from first
+principles (and the instance reported exactly 2520 MHz when locking clocks); NVIDIA's dense
+spec of 181.05; and the measurement itself, which is ~100% of dense and an implausible ~50%
+of sparse. Every L40S roofline bound specsim had produced was 2x optimistic on compute.
+
+Worth noting how 3 and 4 surfaced. Neither was an error message. Both came from an
+arithmetic disagreement — an implied throughput above the speed of the hardware — being
+treated as a fact to explain rather than a number to report. The same instinct produced
+D-017 and D-018 from a factor-of-two gap in a log line.

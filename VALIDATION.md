@@ -1,9 +1,16 @@
 # Validation
 
-**specsim v0.1 contains no self-measured data.** It was built without access to a GPU, and
-by explicit choice without renting one. Everything below is a comparison against
-third-party published measurement, and the `SELF_MEASURED` provenance tier is empty by
-construction (DECISIONS.md D-006).
+**specsim contains one self-measured device, and it is not the H100.** It was built
+without a GPU (D-006); a $20 budget later bought a single L40S for about forty minutes of
+metered time. No `p5.4xlarge` was obtainable in any of 19 availability zones across six
+regions (D-014), so the device that got measured is not the device specsim's
+literature-calibrated constants came from.
+
+Everything about the **H100** below is still a comparison against third-party published
+measurement. The **L40S** rows are `Provenance.SELF_MEASURED`, from
+`validate/self_measured/l40s-llama31-8b-20260826.sqlite`. The two are reported separately
+throughout, because a single "self-measured" banner over both is exactly the claim the
+provenance axis exists to prevent.
 
 That shapes what can honestly be claimed, so this document is organised around the
 distinction:
@@ -252,9 +259,95 @@ Concretely, worst first.
     across vLLM versions, which is why the replicated version is pinned and CI warns on
     drift.
 
-11. **Every non-H100 device is datasheet-only.** No operator table, no calibration.
-    `advise` refuses on them by default; with `--allow-analytic` you get a roofline bound
-    stamped `LOW CONFIDENCE`, which is a bound and not a prediction.
+11. **Every device except the L40S is datasheet-only.** No operator table, no
+    calibration. `advise` refuses on them by default; with `--allow-analytic` you get a
+    roofline bound stamped `LOW CONFIDENCE`, which is a bound and not a prediction. The
+    L40S now has measured coefficients — and measuring it showed the datasheet-only path
+    is worse than it looked, because the H100 efficiency factors do not transfer (below).
+
+12. **The efficiency factors are per-device, and we now have evidence of how far off they
+    travel.** `HBM_KV_READ_EFFICIENCY` is 0.996 on H100 and **0.764** measured on L40S — a
+    30% error in the term that dominates long-context decode. `constants.py` always warned
+    that applying these to other hardware was extrapolation; this quantifies it for one
+    hop. `advise --allow-analytic` on a device with no table is therefore not merely
+    uncertain, it is biased in a direction that depends on the device.
+
+13. **`c_compute` fitted on decode-only points is not the tensor-core term.** At decode the
+    step is memory-bound and GEMM time hides behind the weight read, so the additive
+    roofline's token-linear coefficient is an effective marginal cost. Backing it out as an
+    efficiency gave 471 TFLOPS on a 181 TFLOPS card; `back_out_efficiencies` now refuses
+    any value above peak. The compute term has to come from prefill, where it is not
+    hidden.
+
+---
+
+## Self-measured: L40S, Llama-3.1-8B, vLLM 0.27.1
+
+One device, one model, one engine version, 2026-08-26. `g6e.2xlarge` in us-east-2, driver
+595.91.07, clocks locked at 2520 MHz, `TRITON_ATTN`, bf16 weights and bf16 KV, prefix
+caching off. 30 fit points, 9 held out. Raw DB in `validate/self_measured/`.
+
+### Does the roofline decomposition hold on a device it was never calibrated on?
+
+| Check | Result | Target |
+|---|---|---|
+| Held-out step-time MAPE | **2.00%** (n=9, worst 5.67% at b=48, kv=13824) | ≤ 10% |
+| Held-out interval coverage | 9/9 | 0.85–0.95 nominal 90% |
+| In-sample MAPE / R² | 3.38% / 0.9645 | — |
+| vLLM available KV blocks | **12,085 observed vs 11,984 predicted, +0.84%** | ≤ 2% |
+
+The shape is right. A three-parameter linear model in `(1, kv_tokens, batched_tokens)`,
+fitted on 30 points, predicts nine unseen operating points to 2% — across a 25x range of
+batch and an 800x range of KV. That is the strongest evidence in this document that the
+decomposition is physical rather than merely flexible, and it is the one row here that is
+about specsim's *model* rather than its constants.
+
+The KV-block row is the memory model checked against vLLM's own startup number, on
+hardware it has never seen, with the activation term that carries a deliberate ±30%
+band (D-018). It does not validate the activation constant alone — the block count nets
+weights, activations and non-torch overhead together, so compensating errors would look
+identical.
+
+### Measured coefficients
+
+| | measured | 90% interval |
+|---|---|---|
+| `c_fixed` | 2.1423e-02 s | [2.090e-02, 2.194e-02] |
+| `c_kv` | 1.9851e-07 s/token | [1.787e-07, 2.183e-07] |
+| `c_compute` | 3.4122e-05 s/token | [2.289e-05, 4.536e-05] |
+
+`c_compute` is quoted for completeness and **must not be read as a tensor-core efficiency**
+— see "where specsim is wrong" item 13. Its interval spans a factor of two, which is the
+fit honestly reporting that decode points give it very little leverage.
+
+### Do the H100 efficiency factors transfer? Mostly not.
+
+| Factor | H100 (third-party) | L40S (self-measured) | |
+|---|---|---|---|
+| `HBM_KV_READ_EFFICIENCY` | 0.996 | **0.764** | 30% lower |
+| `HBM_WEIGHT_READ_EFFICIENCY` | 0.815 | **0.920** | 13% higher |
+| `TENSOR_CORE_EFFICIENCY` | 0.773 | ~0.95 (from prefill) | see below |
+
+This is the most useful thing the run produced, and it goes the opposite way for the two
+memory terms. KV reads on the L40S reach 76% of GDDR6 bandwidth where H100's HBM3 reaches
+essentially all of it; weight streaming does *better* on the L40S than on the H100. A
+uniform "L40S is x% of an H100" correction would be wrong in both directions at once.
+
+`TENSOR_CORE_EFFICIENCY` comes from prefill, where compute is not hidden behind the weight
+read. Marginal cost per token across consecutive chunk sizes gives 150–210 TFLOPS, against
+a dense bf16 peak of 181. The spread is real — a single timing per point, and prefill
+attention is quadratic within a chunk — so this is quoted loosely on purpose.
+
+### A device-spec bug the measurement caught
+
+`l40s.yaml` carried `bf16: 362.05e12`, which is NVIDIA's **with-sparsity** headline. Every
+other device file uses dense; `h100_sxm.yaml` even carries a comment saying so. Corrected
+to 181.05e12, confirmed three ways: 142 SMs × 512 FLOP/clk × 2.52 GHz = 183 TFLOPS from
+first principles; NVIDIA's own dense figure of 181.05; and the measured 150–210 TFLOPS,
+which is ~100% of dense and an implausible ~50% of sparse (D-019).
+
+Every roofline bound specsim produced for the L40S was 2x optimistic on the compute term
+before this run.
 
 ---
 

@@ -18,3 +18,20 @@ that is where they came from rather than assuming they are Meta's bytes.
 
 `specsim explain --model <id> --show-config` prints what was parsed, so a mismatch against
 a real deployment is visible rather than buried.
+
+## The mirror is also where measured weights come from
+
+`scripts/aws/launch.sh` loads weights from `NousResearch/Meta-Llama-3.1-8B-Instruct` too,
+not only the config. Gating on `meta-llama/*` is *manual approval*, so a valid token is not
+enough -- the account must have been granted access, and a sweep discovers this only after
+paying to install vLLM. `python -m specsim.profile --hf-repo` sets where the bytes come
+from while `--model` stays the canonical id, so a ProfileDB is still labelled
+`meta-llama/Llama-3.1-8B-Instruct`.
+
+That labelling is only honest because the mirror is architecture-identical, which is the
+same assumption already relied on above, and because step timing depends on tensor shapes
+rather than weight values. It would *not* be safe for anything that depends on the learned
+weights: acceptance rates for a trained proposer are a property of the weights, so an
+EAGLE or draft-model acceptance measurement must not be taken from a mirror without
+checking it is the same checkpoint. The n-gram proposer this run uses reads only the
+output text, so it is unaffected.

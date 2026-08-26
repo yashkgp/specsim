@@ -55,6 +55,17 @@ def _clocks_locked() -> bool:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m specsim.profile")
     p.add_argument("--model", default="meta-llama/Llama-3.1-8B-Instruct")
+    p.add_argument(
+        "--hf-repo", default=None,
+        help=(
+            "HuggingFace repo to load weights from, when it differs from --model. "
+            "--model stays the specsim spec id, so the run is still labelled with the "
+            "canonical model; this only says where the bytes come from. Needed because "
+            "meta-llama/* is gated behind manual approval, while faithful mirrors of the "
+            "same architecture are not -- see model/configs/PROVENANCE.md, which already "
+            "sources the vendored config the same way."
+        ),
+    )
     p.add_argument("--device", default="h100_sxm")
     p.add_argument("--db", type=Path, default=Path("profile.sqlite"))
     p.add_argument("--budget-usd", type=float, required=True)
@@ -72,6 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     device = load_device(args.device)
     model = load_model(args.model)
     kv_dtypes = tuple(x.strip() for x in args.kv_dtypes.split(",") if x.strip())
+    hf_repo = args.hf_repo or args.model
+    if hf_repo != args.model:
+        print(f"spec: {args.model}\nweights: {hf_repo} (architecture-identical mirror)")
 
     if args.fake:
         backend: object = FakeBackend()
@@ -79,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         from specsim.profile.backend import VllmBackend
 
-        backend = VllmBackend(args.model, kv_dtype="fp8" if "fp8" in kv_dtypes else "auto")
+        backend = VllmBackend(hf_repo, kv_dtype="fp8" if "fp8" in kv_dtypes else "auto")
         locked = _clocks_locked()
         if not locked:
             print(
@@ -144,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
                 from specsim.profile.acceptance_probe import VllmAcceptanceSource
 
                 source = VllmAcceptanceSource(
-                    args.model,
+                    hf_repo,
                     proposer_config={"method": "ngram", "num_speculative_tokens": 5,
                                      "prompt_lookup_max": 4},
                 )

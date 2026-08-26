@@ -82,6 +82,13 @@ rate_for() {
   esac
 }
 MODEL="${MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
+# Where the weights actually come from. meta-llama/* is gated behind *manual* approval,
+# so a valid token is not sufficient -- the account must have been granted access, and a
+# run that discovers this does so after paying for the vLLM install. The NousResearch
+# mirror is architecture-identical, ungated, and carries all four safetensors shards;
+# model/configs/PROVENANCE.md already sources specsim's vendored config from it for the
+# same reason. --model stays the canonical id so the DB is labelled correctly.
+HF_REPO="${HF_REPO:-NousResearch/Meta-Llama-3.1-8B-Instruct}"
 HF_SECRET_NAME="${HF_SECRET_NAME:-}"
 # Secrets Manager is region-scoped, and the secret need not live where the GPU does --
 # on-demand p5.4xlarge is London-only in the EU, while the token sits in Ireland. The
@@ -89,12 +96,27 @@ HF_SECRET_NAME="${HF_SECRET_NAME:-}"
 HF_SECRET_REGION="${HF_SECRET_REGION:-eu-west-1}"
 SPECSIM_REPO="${SPECSIM_REPO:-https://github.com/yashkgp/specsim.git}"
 
-if [[ -z "$HF_SECRET_NAME" && "$MODEL" == meta-llama/* ]]; then
-  echo "ERROR: $MODEL is a gated repo and HF_SECRET_NAME is unset." >&2
-  echo "Put a Hugging Face token in Secrets Manager and pass its name, or set" >&2
-  echo "MODEL to an ungated model (Qwen/Qwen3-8B). Launching without it would" >&2
-  echo "burn the budget failing to download weights." >&2
+if [[ -z "$HF_SECRET_NAME" && "$HF_REPO" == meta-llama/* ]]; then
+  echo "ERROR: $HF_REPO is gated and HF_SECRET_NAME is unset." >&2
+  echo "Gating on meta-llama/* is manual-approval, so even a valid token fails unless" >&2
+  echo "the account has been granted access. Either leave HF_REPO at its default" >&2
+  echo "(the ungated NousResearch mirror) or supply a token for an approved account." >&2
   exit 2
+fi
+
+# Check the weights are reachable before renting anything. This is a public HEAD request
+# from the laptop; the alternative is discovering a 401 on the instance after paying for
+# an eight-gigabyte vLLM install, which is exactly what happened on run 4.
+HF_CODE=$(curl -sL --max-time 25 -o /dev/null -w '%{http_code}' \
+  "https://huggingface.co/${HF_REPO}/resolve/main/config.json" || echo 000)
+if [[ -n "$HF_SECRET_NAME" ]]; then
+  echo "weights    : $HF_REPO (token supplied; anonymous reachability = HTTP $HF_CODE)"
+elif [[ "$HF_CODE" != "200" ]]; then
+  echo "ERROR: $HF_REPO returns HTTP $HF_CODE anonymously and no token was given." >&2
+  echo "Nothing has been created. Fix the repo id or supply HF_SECRET_NAME." >&2
+  exit 2
+else
+  echo "weights    : $HF_REPO (ungated, HTTP 200, no token needed)"
 fi
 
 RUN_ID="$(date -u +%Y%m%d-%H%M%S)"
@@ -213,9 +235,23 @@ if [ -n "$HF_SECRET_NAME" ]; then
   ( set +x
     umask 077
     mkdir -p "\$HF_HOME"
+    # The console stores a "key/value" secret as a JSON object and a "plaintext" secret
+    # as a bare string, and huggingface_hub only accepts the bare token. Writing the JSON
+    # verbatim produces a non-empty file that fails authentication later with a 401 that
+    # looks exactly like a permissions problem -- so normalise here rather than guess.
     aws secretsmanager get-secret-value --region $HF_SECRET_REGION \
-      --secret-id "$HF_SECRET_NAME" --query SecretString --output text \
-      > "\$HF_HOME/token" 2>/dev/null
+      --secret-id "$HF_SECRET_NAME" --query SecretString --output text 2>/dev/null \
+    | python3 -c 'import json,sys
+raw = sys.stdin.read().strip()
+tok = raw
+if raw.startswith("{"):
+    try:
+        d = json.loads(raw)
+        hits = [v for v in d.values() if isinstance(v, str) and v.startswith("hf_")]
+        tok = hits[0] if hits else ""
+    except ValueError:
+        tok = ""
+sys.stdout.write(tok)' > "\$HF_HOME/token"
   )
   chmod 600 "\$HF_HOME/token"
   if [ ! -s "\$HF_HOME/token" ]; then
@@ -252,6 +288,20 @@ fi
 PYVER=\$(/opt/venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])')
 echo "python in venv: \$PYVER"
 
+# Can this box actually fetch the weights? Run 4 installed vLLM and only then found the
+# repo was gated. One request answers it.
+HF_CODE=\$(curl -sL --max-time 30 -o /dev/null -w '%{http_code}' \
+  "https://huggingface.co/${HF_REPO}/resolve/main/config.json")
+echo "weights reachable: HTTP \$HF_CODE for ${HF_REPO}"
+if [ "\$HF_CODE" != "200" ]; then
+  echo "ERROR: cannot read ${HF_REPO} (HTTP \$HF_CODE). Aborting before the vLLM install."
+  echo "       401/403 means gated: meta-llama/* needs manual approval on the account,"
+  echo "       not merely a valid token. Use an ungated mirror instead."
+  sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log > /opt/abort.log
+  aws s3 cp /opt/abort.log s3://${BUCKET}/ --region $BUCKET_REGION || true
+  shutdown -h now
+fi
+
 # Source arrives via S3, not git clone. The repo is private, the instance has no GitHub
 # credentials, and it must not have any -- a deploy key or PAT on a throwaway box in a
 # production account is a worse problem than the one it solves. launch.sh uploads a
@@ -279,7 +329,7 @@ fi
 /opt/venv/bin/python -c 'import vllm; print("vllm", vllm.__version__)'
 
 /opt/venv/bin/python -m specsim.profile \
-  --model "$MODEL" --device $DEVICE \
+  --model "$MODEL" --hf-repo "$HF_REPO" --device $DEVICE \
   --db /opt/profile-${RUN_ID}.sqlite \
   --json-out /opt/profile-${RUN_ID}.json \
   --budget-usd $BUDGET_USD --hourly-usd $HOURLY_USD || echo "SWEEP FAILED"

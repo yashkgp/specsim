@@ -52,6 +52,18 @@ def _clocks_locked() -> bool:
     return bool(current) and current not in {"[N/A]", "[Not Supported]"}
 
 
+def _run_notes(extra: str | None, hf_repo: str) -> str:
+    """Measurement conditions worth carrying with the numbers forever."""
+    import os
+
+    parts = [f"weights={hf_repo}"]
+    backend = os.environ.get("VLLM_ATTENTION_BACKEND")
+    parts.append(f"attn_backend={backend or 'auto-selected'}")
+    if extra:
+        parts.append(extra)
+    return "; ".join(parts)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m specsim.profile")
     p.add_argument("--model", default="meta-llama/Llama-3.1-8B-Instruct")
@@ -77,6 +89,14 @@ def main(argv: list[str] | None = None) -> int:
         help="use FakeBackend -- a dry run of the whole pipeline with no GPU",
     )
     p.add_argument("--skip-acceptance", action="store_true")
+    p.add_argument(
+        "--notes", default=None,
+        help=(
+            "Free text stored on the run row. Use it for measurement conditions that "
+            "change what the coefficients mean -- the attention backend above all, since "
+            "FlashInfer and Triton kernels reach different fractions of peak."
+        ),
+    )
     p.add_argument("--json-out", type=Path, default=None)
     args = p.parse_args(argv)
 
@@ -119,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
             clocks_locked=locked,
             gpu_name=_nvidia_smi("name"),
             driver_version=_nvidia_smi("driver_version"),
+            notes=_run_notes(args.notes, hf_repo),
         )
 
         report = collect(

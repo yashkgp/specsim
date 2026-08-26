@@ -40,12 +40,12 @@ REGION="$BUCKET_REGION"   # used for bucket + pricing lookups until an instance 
 # coefficients (CITATIONS.md `specdecode-bench`) -- that comparison only means anything on
 # the same silicon.
 #
-# g6e.2xlarge (1x L40S 48GB) is the fallback, and it is a real result rather than a
-# consolation prize: `l40s` is already in specsim's device list as datasheet-only, so a
-# sweep there converts VALIDATION.md's "every non-H100 device is datasheet-only" into a
-# measured entry. What it cannot do is validate the H100 efficiency factors, so the two
-# outcomes are recorded differently. 8 vCPU rather than g6e.xlarge's 4: vLLM's startup is
-# CPU-bound and 4 cores makes model loading slow enough to eat the budget.
+# g6e (1x L40S 48GB) is the fallback, and it is a real result rather than a consolation
+# prize: `l40s` is already in specsim's device list as datasheet-only, so a sweep there
+# converts VALIDATION.md's "every non-H100 device is datasheet-only" into a measured
+# entry. What it cannot do is validate the H100 efficiency factors, so the two outcomes
+# are recorded differently.
+#
 # Every g6e size carries exactly one L40S; only vCPU and host RAM differ. They are
 # therefore interchangeable for a single-GPU sweep, and listing several multiplies the
 # capacity pool for an identical measurement. Ordered by how comfortably each runs vLLM's
@@ -272,7 +272,9 @@ fi
 # relying on it.
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq python3-venv python3-dev build-essential
+# ninja-build because FlashInfer JIT-compiles its attention kernels at engine start and
+# shells out to ninja; without it vLLM dies after loading the model.
+apt-get install -y -qq python3-venv python3-dev build-essential ninja-build
 python3 -m venv /opt/venv
 if [ ! -x /opt/venv/bin/python ]; then
   echo "ERROR: venv creation failed; nothing downstream can work. Aborting."
@@ -328,8 +330,24 @@ fi
 /opt/venv/bin/uv pip install -q --python /opt/venv/bin/python "vllm==0.27.1" datasets
 /opt/venv/bin/python -c 'import vllm; print("vllm", vllm.__version__)'
 
+# Pin the attention backend rather than letting vLLM choose. For a measurement run an
+# auto-selected backend is a problem in itself: FlashInfer and Triton kernels reach
+# different fractions of peak, so the coefficients would depend on a choice nothing
+# recorded. FlashInfer is the production default on Ada and Hopper, so prefer it -- but
+# it JIT-compiles through ninja and nvcc, and the base image has neither by default.
+# Whichever is used is written into the run row, so a DB always says what produced it.
+if command -v ninja >/dev/null 2>&1 && command -v nvcc >/dev/null 2>&1; then
+  export VLLM_ATTENTION_BACKEND=FLASHINFER
+else
+  echo "nvcc or ninja missing (nvcc: \$(command -v nvcc || echo none)); FlashInfer cannot"
+  echo "JIT its kernels, so pinning TRITON_ATTN, which needs no external toolchain."
+  export VLLM_ATTENTION_BACKEND=TRITON_ATTN
+fi
+echo "attention backend: \$VLLM_ATTENTION_BACKEND"
+
 /opt/venv/bin/python -m specsim.profile \
   --model "$MODEL" --hf-repo "$HF_REPO" --device $DEVICE \
+  --notes "instance=$TRY_TYPE region=$TRY_REGION src=$SRC_COMMIT" \
   --db /opt/profile-${RUN_ID}.sqlite \
   --json-out /opt/profile-${RUN_ID}.json \
   --budget-usd $BUDGET_USD --hourly-usd $HOURLY_USD || echo "SWEEP FAILED"

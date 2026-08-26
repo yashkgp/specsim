@@ -245,7 +245,12 @@ if [ ! -x /opt/venv/bin/python ]; then
   shutdown -h now
 fi
 /opt/venv/bin/pip install -q -U pip
-/opt/venv/bin/pip install -q "vllm==0.27.1" datasets
+
+# Cheap checks before expensive ones -- the same value-ordering rule the sweep's own
+# stages follow. The first run of this script spent 55 minutes installing vLLM and then
+# failed on a one-line interpreter check, because the order was the other way round.
+PYVER=\$(/opt/venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+echo "python in venv: \$PYVER"
 
 # Source arrives via S3, not git clone. The repo is private, the instance has no GitHub
 # credentials, and it must not have any -- a deploy key or PAT on a throwaway box in a
@@ -253,7 +258,25 @@ fi
 # 'git archive' of HEAD, so what runs is exactly a recorded commit.
 aws s3 cp s3://${BUCKET}/src/specsim.tar.gz /tmp/specsim.tar.gz --region $BUCKET_REGION
 mkdir -p /opt/specsim && tar xzf /tmp/specsim.tar.gz -C /opt/specsim
-/opt/venv/bin/pip install -q -e /opt/specsim
+
+# specsim itself installs in seconds (pyyaml and click), and installing it here rather
+# than after vLLM is what makes a requires-python mismatch cost seconds instead of an
+# hour of metered time.
+if ! /opt/venv/bin/pip install -q -e /opt/specsim; then
+  echo "ERROR: specsim failed to install under python \$PYVER."
+  echo "       pyproject.toml requires >=3.11; this AMI must ship at least that."
+  sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log > /opt/abort.log
+  aws s3 cp /opt/abort.log s3://${BUCKET}/ --region $BUCKET_REGION || true
+  shutdown -h now
+fi
+/opt/venv/bin/python -c 'import specsim; print("specsim import OK")'
+
+# uv resolves and downloads in parallel; vLLM pulls torch plus the nvidia-* CUDA wheels,
+# several GB in total, and on the 4-vCPU instance sizes that pip took roughly 55 minutes
+# at \$1.86/h. This is the single most expensive line in the run.
+/opt/venv/bin/pip install -q uv
+/opt/venv/bin/uv pip install -q --python /opt/venv/bin/python "vllm==0.27.1" datasets
+/opt/venv/bin/python -c 'import vllm; print("vllm", vllm.__version__)'
 
 /opt/venv/bin/python -m specsim.profile \
   --model "$MODEL" --device $DEVICE \
@@ -308,9 +331,12 @@ for TRY_REGION in $REGIONS; do
     echo "region $TRY_REGION: no verified rate for $TRY_TYPE, skipping" ; continue
   fi
   echo "region $TRY_REGION"
+  # Ubuntu 24.04, not 22.04: 22.04's system python is 3.10 and pyproject.toml requires
+  # >=3.11, so specsim cannot install there at all. 24.04 ships python 3.12, and vLLM
+  # 0.27.1 is an abi3 cp38 wheel declaring >=3.10,<3.15, so it is happy either way.
   AMI=$(command aws --profile "$PROFILE" --region "$TRY_REGION" --output text \
     ssm get-parameter --name \
-    /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id \
+    /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id \
     --query Parameter.Value 2>/dev/null)
   if [[ -z "$AMI" || "$AMI" == "None" ]]; then
     echo "  no DLAMI published in $TRY_REGION, skipping"; continue

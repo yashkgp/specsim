@@ -318,6 +318,11 @@ python -m specsim.profile --fake ...     # dry-run the whole pipeline with no GP
 V1 spec turned out to be wrong, with the evidence that changed it — including the four
 defects the GPU run exposed and the three launches that failed before it.
 
+[`IMPROVEMENTS.md`](IMPROVEMENTS.md) is the other half of that record: what is still wrong,
+what it would cost to fix, and which claims currently rest on the least evidence. It opens
+with four defects that need no GPU and no spend, including one number in this README that is
+correct for a reason the code cannot yet demonstrate.
+
 **The vLLM pin is a decision, not neglect.** specsim replicates the scheduler behaviour and
 CLI surface of exactly one version. That is 0.27.1 while upstream is at 0.28.0, because
 moving it means re-reading `vllm/v1/core/sched/scheduler.py` and regenerating the

@@ -270,3 +270,46 @@ Two guards, deliberately redundant:
 The grid keeps the oversized points rather than trimming them: they are feasible on larger
 devices, and which points survive is a property of the device being measured, not of the
 grid. Both counts appear in the sweep summary so a DB never implies coverage it lacks.
+
+## D-016 — a safety check must not be able to crash the thing it protects
+
+`VllmBackend._require_single_wave` (D-015) read `num_gpu_blocks` to decide whether a point
+fits. That property walks a vLLM attribute path, and in v0.27.1 the path moved: the block
+count is assigned inside `EngineCore._initialize_kv_caches`, which under the multiprocess
+engine runs in a *different process* from the one holding the `LLM` object. It raised, as
+it is designed to rather than return a plausible zero — and because the guard ran on every
+timing point, the first point of the sweep killed the run.
+
+The property is right to fail loudly. The guard was wrong to depend on it. Capacity is
+something the collector already models, so the collector now hands the backend a number
+and the backend checks only what it can know cheaply. A check that can crash its caller is
+worse than no check.
+
+Separately, the `kv_blocks` stage genuinely does need vLLM's own count — that is the whole
+point of the stage, since it nets out the activation term. It now catches the failure,
+records `CollectReport.unavailable[stage]` with the reason, and lets the sweep finish.
+Stages are value-ordered, so by the time it runs, the fit and holdout are already banked;
+losing the whole run to the fourth-most-valuable stage inverts that ordering just as surely
+as the budget bug in D-013 did.
+
+## D-017 — one engine, one KV dtype
+
+The sweep looped its grid over `("bf16", "fp8")` while building a single engine with
+`kv_dtype="fp8"`. A vLLM engine keeps its KV cache dtype for its lifetime, so every point
+was measured under fp8 and half of them were recorded as bf16.
+
+This is not cosmetic. fp8 KV is half the bytes per token, so it roughly doubles both the
+cache capacity and the true `c_kv`. A consumer selecting the bf16 rows would get fp8
+numbers, and half the metered sweep was spent re-measuring an identical condition under a
+different label.
+
+It surfaced from an arithmetic disagreement rather than an error: vLLM reported a KV cache
+of 386,736 tokens where specsim's bf16 memory model predicted about 183k. A factor of two
+is the signature of the dtype, and the model was right — it was being asked about the wrong
+cache format.
+
+`collect` now refuses any dtype the backend is not running, and the default is a single
+`bf16` — bf16 because that is the format the published H100 coefficients specsim calibrates
+against were measured at. Covering both dtypes honestly costs one engine start each, which
+the resume logic already supports; it is not free, and pretending it was free is exactly
+what produced the bad rows.

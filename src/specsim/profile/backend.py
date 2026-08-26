@@ -35,8 +35,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from specsim.constants import VLLM_BLOCK_SIZE_TOKENS
-
 
 @dataclass(frozen=True)
 class StepTiming:
@@ -66,6 +64,17 @@ class Backend(Protocol):
 
     @property
     def vllm_version(self) -> str: ...
+
+    @property
+    def kv_dtype(self) -> str:
+        """The KV cache dtype this engine is actually running.
+
+        An engine is built with one KV dtype and keeps it for its lifetime, so the
+        collector must not record a point under any other. fp8 halves the bytes per
+        token, which roughly doubles both the KV capacity and c_kv -- mislabelling a
+        point is not a cosmetic error.
+        """
+        ...
 
     @property
     def num_gpu_blocks(self) -> int:
@@ -114,6 +123,7 @@ class FakeBackend:
     c_kv: float = 3.926e-08
     c_compute: float = 2.101e-05
     noise_rel: float = 0.01
+    kv_cache_dtype: str = "bf16"
     correlated_noise: bool = False
     """Add a slow drift shared between measurements taken close together in time.
 
@@ -144,6 +154,10 @@ class FakeBackend:
     @property
     def vllm_version(self) -> str:
         return self.version
+
+    @property
+    def kv_dtype(self) -> str:
+        return self.kv_cache_dtype
 
     @property
     def num_gpu_blocks(self) -> int:
@@ -226,12 +240,19 @@ class VllmBackend:
         )
         self._token_id = 1000  # arbitrary in-vocabulary id; content is irrelevant to timing
         self._max_num_seqs = max_num_seqs
+        # vLLM resolves "auto" to the model dtype; record the resolved name so a sample
+        # is never filed under a dtype the engine was not running.
+        self._kv_dtype = "bf16" if kv_dtype == "auto" else kv_dtype
 
     @property
     def vllm_version(self) -> str:
         import vllm
 
         return str(vllm.__version__)
+
+    @property
+    def kv_dtype(self) -> str:
+        return self._kv_dtype
 
     @property
     def num_gpu_blocks(self) -> int:
@@ -242,6 +263,11 @@ class VllmBackend:
         activation fit.
         """
         for path in (
+            # v0.27.1 sets this in EngineCore._initialize_kv_caches as
+            # vllm_config.cache_config.num_gpu_blocks. With the MP engine that assignment
+            # happens in the EngineCore process, so the parent's copy may stay None --
+            # which is why this fails loudly instead of returning a plausible zero.
+            ("llm_engine", "vllm_config", "cache_config", "num_gpu_blocks"),
             ("llm_engine", "cache_config", "num_gpu_blocks"),
             ("llm_engine", "model_executor", "cache_config", "num_gpu_blocks"),
         ):
@@ -272,6 +298,15 @@ class VllmBackend:
         self._llm.generate(prompts, params, use_tqdm=False)
         return time.perf_counter() - start
 
+    kv_capacity_tokens: int | None = None
+    """Capacity the collector believes this GPU has, for the single-wave guard.
+
+    Supplied from outside rather than read from vLLM: the engine's own block count lives
+    behind an attribute path that moves between releases and, under the multiprocess
+    engine, may not be visible from this process at all. A safety check that itself
+    crashes is worse than no safety check, and on run 6 it cost a whole sweep.
+    """
+
     def _require_single_wave(self, *, batch: int, kv_tokens: int) -> None:
         """Refuse a point vLLM would have to run in more than one wave.
 
@@ -286,10 +321,10 @@ class VllmBackend:
                 f"batch {batch} exceeds max_num_seqs {self._max_num_seqs}: vLLM would run "
                 "this in waves and the result would describe a smaller batch."
             )
-        capacity = self.num_gpu_blocks * VLLM_BLOCK_SIZE_TOKENS
-        if kv_tokens > capacity:
+        capacity = self.kv_capacity_tokens
+        if capacity is not None and kv_tokens > capacity:
             raise RuntimeError(
-                f"point needs {kv_tokens:,} KV tokens but this GPU has {capacity:,}. "
+                f"point needs {kv_tokens:,} KV tokens but capacity is {capacity:,}. "
                 "vLLM would schedule a subset and the measurement would be mislabelled."
             )
 

@@ -82,7 +82,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--db", type=Path, default=Path("profile.sqlite"))
     p.add_argument("--budget-usd", type=float, required=True)
     p.add_argument("--hourly-usd", type=float, required=True)
-    p.add_argument("--kv-dtypes", default="bf16,fp8")
+    p.add_argument(
+        "--kv-dtypes", default="bf16",
+        help=(
+            "KV cache dtypes to sweep. One engine runs one KV dtype for its lifetime, so "
+            "more than one value here needs one engine start per dtype and roughly four "
+            "extra minutes each. bf16 by default because that is what the published H100 "
+            "coefficients specsim calibrates against were measured at."
+        ),
+    )
     p.add_argument("--resume-run", type=int, default=None)
     p.add_argument(
         "--fake", action="store_true",
@@ -113,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         from specsim.profile.backend import VllmBackend
 
-        backend = VllmBackend(hf_repo, kv_dtype="fp8" if "fp8" in kv_dtypes else "auto")
+        backend = VllmBackend(hf_repo, kv_dtype=kv_dtypes[0])
         locked = _clocks_locked()
         if not locked:
             print(

@@ -113,6 +113,13 @@ class CollectReport:
     resumed: int = 0
     stages_completed: list[str] = field(default_factory=list)
     stages_cut: list[str] = field(default_factory=list)
+    unavailable: dict[str, str] = field(default_factory=dict)
+    """Stages that could not run for a reason other than budget or device capacity.
+
+    Distinct from both: not "too expensive" and not "impossible on this GPU", but "this
+    build of vLLM would not tell us". Carries the reason so the gap is diagnosable from
+    the DB alone.
+    """
     infeasible: dict[str, int] = field(default_factory=dict)
     """Points dropped because their KV footprint exceeds the device, per stage.
 
@@ -134,6 +141,8 @@ class CollectReport:
         if self.infeasible:
             detail = ", ".join(f"{s}: {n}" for s, n in self.infeasible.items())
             lines.append(f"  dropped, exceeds device KV capacity: {detail}")
+        for stage, why in self.unavailable.items():
+            lines.append(f"  {stage} UNAVAILABLE: {why}")
         if self.stages_cut:
             # Naming what was NOT measured is the point -- a silent cap reads as
             # "covered everything" when it did not.
@@ -212,7 +221,7 @@ def collect(
     model: ModelSpec,
     device: DeviceSpec,
     budget: BudgetGuard,
-    kv_dtypes: Sequence[str] = ("bf16", "fp8"),
+    kv_dtypes: Sequence[str] = ("bf16",),
     order: Sequence[Stage] = DEFAULT_ORDER,
     verbose: bool = True,
 ) -> CollectReport:
@@ -248,6 +257,29 @@ def collect(
             f"    b={batch:<4} kv={kv_tokens:<8} {kv_dtype:<5} "
             f"measured {timing_median * 1e3:8.3f} ms  predicted {predicted * 1e3:8.3f} ms  "
             f"({(timing_median - predicted) / predicted * 100:+6.1f}%)"
+        )
+
+    # An engine is built with one KV dtype and keeps it for its lifetime. Sweeping a
+    # dtype it is not running would file every one of those points under a cache format
+    # that was never used -- and fp8 halves the bytes per token, so c_kv differs by about
+    # 2x between them. Refuse rather than mislabel; to cover both, call collect once per
+    # dtype with a backend built for each, which the resume logic already supports.
+    engine_dtype = getattr(backend, "kv_dtype", None)
+    if engine_dtype is not None:
+        wrong = [d for d in kv_dtypes if d != engine_dtype]
+        if wrong:
+            raise ValueError(
+                f"backend is running kv_dtype={engine_dtype!r} but the sweep was asked "
+                f"for {wrong!r}. Those points would be recorded under a cache format the "
+                f"engine never used. Build one backend per dtype and call collect for "
+                f"each."
+            )
+
+    # Hand the backend the capacity the collector believes in, so its single-wave guard
+    # does not have to read a vLLM internal (D-016).
+    if hasattr(backend, "kv_capacity_tokens"):
+        backend.kv_capacity_tokens = int(
+            KV_CAPACITY_SAFETY * kv_capacity_tokens(model, device, kv_dtypes[0])
         )
 
     for position, stage in enumerate(order):
@@ -323,7 +355,17 @@ def collect(
                     enable_prefix_caching=False, proposer="off", num_speculative_tokens=0,
                 )
                 predicted = compute_budget(model, device, cfg).num_kv_blocks.mean
-                observed = backend.num_gpu_blocks
+                try:
+                    observed = backend.num_gpu_blocks
+                except RuntimeError as exc:
+                    # This stage, alone in the sweep, needs a number that lives behind a
+                    # vLLM attribute path -- and under the multiprocess engine it may not
+                    # be readable from this process at all. Losing it must cost this
+                    # stage, not the run: fit and holdout are worth more and have already
+                    # completed by the time we get here. Reported, never silent.
+                    note(f"    kv_blocks unavailable: {exc}")
+                    report.unavailable[stage.name] = str(exc)
+                    break
                 db.add_kv_blocks(
                     run_id, tp_size=1, kv_dtype=kv_dtypes[0], max_num_seqs=seqs,
                     max_num_batched_tokens=tokens, gpu_memory_utilization=util,

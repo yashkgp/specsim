@@ -69,15 +69,13 @@ def test_full_sweep_collects_every_stage(env):
         )
         assert report.stages_cut == []
         assert set(report.stages_completed) == {s.name for s in DEFAULT_ORDER}
-        # 9 batches x 4 contexts x 2 kv dtypes for the fit, 4 x 3 for the holdout, less
-        # the points whose KV cannot fit on this device. The grid deliberately extends
-        # past what one GPU holds; those points are dropped rather than measured as a
-        # smaller batch (D-015). On an H100: 4 of the 36 bf16 fit points, but only 2 of
-        # the fp8 ones -- fp8 KV is half the bytes per token, so it fits strictly more.
-        # That asymmetry is the check that capacity is really being consulted per dtype
-        # rather than a fixed batch ceiling being applied.
-        assert report.infeasible == {"fit": 4 + 2, "holdout": 1}
-        assert report.taken["decode"] == (36 - 4) + (36 - 2) + (12 - 1)
+        # 9 batches x 4 contexts for the fit and 4 x 3 for the holdout, at one KV dtype
+        # -- an engine runs one dtype for its lifetime (D-017). Less the points whose KV
+        # cannot fit: the grid deliberately extends past what one GPU holds, and those
+        # are dropped rather than measured as a smaller batch (D-015). On an H100 at
+        # bf16 that is 4 of 36 fit points and 1 of 12 holdout points.
+        assert report.infeasible == {"fit": 4, "holdout": 1}
+        assert report.taken["decode"] == (36 - 4) + (12 - 1)
         assert report.taken["prefill"] == 5 * 3
         assert report.taken["kv_blocks"] == 6
         assert report.taken["verify"] == 4 * 5
@@ -290,3 +288,31 @@ def test_points_exceeding_kv_capacity_are_dropped_not_measured(env):
     for b, c in over:
         assert (b, b * (c + GEN_TOKENS // 2)) not in stored
     assert "exceeds device KV capacity" in report.summary()
+
+
+def test_sweeping_a_dtype_the_engine_is_not_running_is_refused(env):
+    """Recording a point under a KV dtype the engine never used must be impossible.
+
+    An engine is built with one KV cache dtype and keeps it for its lifetime. An earlier
+    version built one fp8 engine and then looped the grid over ("bf16", "fp8"), so half
+    the rows claimed a cache format that was never used. fp8 halves the bytes per token,
+    so c_kv differs by roughly 2x between them -- and the mislabelling was visible on the
+    real run only because vLLM reported 386,736 KV tokens where the bf16 memory model
+    predicted 183k.
+    """
+    model, device, path = env
+    backend = FakeBackend(kv_cache_dtype="bf16")
+    with ProfileDB.open(path) as db:
+        run_id = _start(db, backend)
+        with pytest.raises(ValueError, match="never used"):
+            collect(
+                backend, db, run_id=run_id, model=model, device=device,
+                budget=_generous(), kv_dtypes=("bf16", "fp8"), verbose=False,
+            )
+        # The matching dtype is fine, and nothing from the refused call was recorded.
+        report = collect(
+            backend, db, run_id=run_id, model=model, device=device,
+            budget=_generous(), kv_dtypes=("bf16",), verbose=False,
+        )
+        assert report.taken["decode"] > 0
+        assert {r.kv_dtype for r in db.step_samples(run_id, kind="decode")} == {"bf16"}

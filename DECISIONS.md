@@ -195,3 +195,40 @@ A third, cheaper bug: the budget guard originally let a cut in one stage fall th
 later ones, so a sweep could come home with the least valuable data (`rejection`) and a
 hole where more valuable data should be (`kv_blocks`). Stages are value-ordered, so a cut
 now stops the sweep and every remaining stage is reported as unmeasured.
+
+## D-014 — the self-measured tier is L40S, not H100, because no H100 exists to rent
+
+The plan (D-006) assumed no GPU at all. A $20 budget made one available, so the goal became
+the smallest useful `Provenance.SELF_MEASURED` set: a Tier-A sweep on one H100, chosen
+specifically because SpecDecode-Bench's published coefficients (`specdecode-bench` in
+CITATIONS.md) are H100 numbers, and a cross-check only means something on the same silicon.
+
+**There is no H100 to rent.** `p5.4xlarge` — the single-H100 SKU, GA since August 2025 — is
+offered in 19 availability zones across six regions on this account. On 2026-08-26 every
+one of them returned `InsufficientInstanceCapacity` on two separate passes 10 minutes
+apart, including all 13 US zones, where the on-demand P quota is 768 vCPUs against the 16
+the instance needs. Spot placement scores were 1/10 in every zone. Capacity Blocks, the
+guaranteed-capacity path, are unavailable: the organisation's management account is pending
+verification. This is not a quota problem, a permissions problem or a regional problem, and
+no amount of retrying inside a $20 budget fixes it.
+
+So the measured device is the L40S (`g6e.*`, one L40S 48GB per instance, $1.86–$3.00/h).
+What that changes:
+
+- **What it establishes.** `l40s.yaml` is datasheet-only today, as are four of specsim's
+  five devices. A sweep there produces genuinely self-measured `c_fixed`, `c_kv` and
+  `c_compute`, the efficiency factors backed out of them, `PER_STEP_OVERHEAD_S` for this
+  vLLM version, and an activation constant to check `ACTIVATION_BYTES_PER_TOKEN_PER_HIDDEN`
+  against — the memory model's declared soft spot. It also exercises the whole profile
+  layer against real hardware for the first time.
+- **What it cannot establish.** Nothing about the H100. The three efficiency constants in
+  `constants.py` stay `THIRD_PARTY`, calibrated against SpecDecode-Bench and not confirmed
+  by us. Applying L40S-measured efficiencies to an H100 is exactly the extrapolation those
+  constants' docstrings warn against, and specsim must not do it.
+- **What it means for the claim.** VALIDATION.md's "every non-H100 device is datasheet-only"
+  becomes false for one device, and the H100 row stays third-party. The two must be reported
+  separately; a single "self-measured" banner over both would be the precise dishonesty the
+  provenance axis exists to prevent.
+
+Retrying for an H100 later is worth doing, and the launcher tries every H100 zone before
+falling back, so it costs nothing to leave in place.

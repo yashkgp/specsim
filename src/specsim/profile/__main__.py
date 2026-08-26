@@ -192,10 +192,21 @@ def main(argv: list[str] | None = None) -> int:
                                      "prompt_lookup_max": 4},
                 )
             print("\n[acceptance]")
-            results = probe(
-                source, db, run_id=run_id, target_model=args.model,  # type: ignore[arg-type]
-                proposers=("ngram",), domains=DEFAULT_DOMAINS,
-            )
+            # Last and least valuable stage, and the one that starts a second engine and
+            # fetches third-party datasets -- so it has the most ways to fail. It must not
+            # take the fit down with it: by this point the coefficients are already
+            # committed, and losing the JSON summary to a dataset download would be the
+            # same value inversion D-016 fixed in collect.
+            try:
+                results = probe(
+                    source, db, run_id=run_id,  # type: ignore[arg-type]
+                    target_model=args.model,
+                    proposers=("ngram",), domains=DEFAULT_DOMAINS,
+                )
+            except Exception as exc:  # reported, never swallowed
+                print(f"  acceptance probe failed: {exc!r}", file=sys.stderr)
+                result["acceptance_error"] = repr(exc)
+                results = []
             if results:
                 ratio = domain_transfer_ratio(results, "ngram")
                 print(f"  n-gram alpha_1 spread across domains: {ratio:.2f}x "

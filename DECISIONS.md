@@ -313,3 +313,33 @@ cache format.
 against were measured at. Covering both dtypes honestly costs one engine start each, which
 the resume logic already supports; it is not free, and pretending it was free is exactly
 what produced the bad rows.
+
+## D-018 — the first self-measured validation point came out of a failed run
+
+Run 6 collected zero step samples: a guard crashed on its first timing point (D-016). Its
+vLLM startup banner is still a measurement, though, and a useful one.
+
+vLLM reported `GPU KV cache size: 386,736 tokens` for Llama-3.1-8B on one L40S 48GB at
+`gpu_memory_utilization=0.90`, `max_num_seqs=256`, `max_num_batched_tokens=8192`. That run
+was mistakenly using an fp8 KV cache (D-017), which is exactly half the bytes per token, so
+the bf16-equivalent capacity is 193,368 tokens. `specsim.cost.memory.compute_budget`
+predicts **191,745** for the same configuration.
+
+**0.85% error**, on a device specsim has never run on, from a model whose declared soft
+spot — `ACTIVATION_BYTES_PER_TOKEN_PER_HIDDEN` — carries a deliberate +/-30% band. The
+observation sits inside the +/-1.4% interval the model itself quotes.
+
+Two things this is and is not:
+
+- It **is** a self-measured check of the memory model, at one configuration, on our own
+  hardware. VALIDATION.md previously listed available-KV-blocks accuracy against published
+  third-party startup logs with a 2% target; this is the same check at 0.85%, and
+  `Provenance.SELF_MEASURED`.
+- It is **not** a validation of the activation constant in isolation. The KV-block count
+  nets weights, activations and non-torch overhead together, so a compensating pair of
+  errors would look identical. That is exactly why the target was always the block count
+  rather than the activation figure alone, and the caveat stands unchanged.
+
+Worth recording how it was found: the factor-of-two disagreement between 386,736 and the
+model's 183k reading was the *signal* that the dtype was wrong, not noise to be explained
+away. Chasing it produced both D-017 and this number.

@@ -200,6 +200,23 @@ class FakeBackend:
 # ---------------------------------------------------------------------------------------
 
 
+VLLM_KV_CACHE_DTYPE = {
+    # specsim spells dtypes the short way ("bf16"); vLLM's CacheConfig.cache_dtype is a
+    # pydantic Literal that accepts "bfloat16"/"float16"/"fp8"/"auto" and rejects "bf16"
+    # outright. Passing specsim's own vocabulary straight through cost a launch, so the
+    # translation is explicit and total rather than incidental.
+    "bf16": "bfloat16",
+    "bfloat16": "bfloat16",
+    "fp16": "float16",
+    "float16": "float16",
+    "fp8": "fp8",
+    "fp8_e4m3": "fp8_e4m3",
+    "fp8_e5m2": "fp8_e5m2",
+    "auto": "auto",
+}
+"""specsim KV dtype name -> the string vLLM's CacheConfig will accept."""
+
+
 class VllmBackend:
     """Drives a real vLLM through its public ``LLM`` API.
 
@@ -225,10 +242,20 @@ class VllmBackend:
     ) -> None:
         from vllm import LLM  # imported here: specsim must stay importable without CUDA
 
+        try:
+            vllm_kv_dtype = VLLM_KV_CACHE_DTYPE[kv_dtype]
+        except KeyError:
+            raise ValueError(
+                f"no vLLM cache_dtype mapping for {kv_dtype!r}; known: "
+                f"{', '.join(sorted(VLLM_KV_CACHE_DTYPE))}. Add it to "
+                "VLLM_KV_CACHE_DTYPE rather than passing the name through, which vLLM "
+                "rejects with a pydantic literal error."
+            ) from None
+
         self._llm = LLM(
             model=model,
             tensor_parallel_size=tp_size,
-            kv_cache_dtype=kv_dtype,
+            kv_cache_dtype=vllm_kv_dtype,
             dtype=dtype,
             max_num_seqs=max_num_seqs,
             max_num_batched_tokens=max_num_batched_tokens,
@@ -240,8 +267,8 @@ class VllmBackend:
         )
         self._token_id = 1000  # arbitrary in-vocabulary id; content is irrelevant to timing
         self._max_num_seqs = max_num_seqs
-        # vLLM resolves "auto" to the model dtype; record the resolved name so a sample
-        # is never filed under a dtype the engine was not running.
+        # Keep specsim's own spelling, not vLLM's: this is what lands in the DB, and the
+        # DB should speak one vocabulary. "auto" resolves to the model dtype, bf16 here.
         self._kv_dtype = "bf16" if kv_dtype == "auto" else kv_dtype
 
     @property

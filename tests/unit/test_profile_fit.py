@@ -273,3 +273,31 @@ def test_holdout_coverage_needs_a_prediction_interval_not_a_confidence_interval(
     # And the shipped path must be the corrected one.
     fit = fit_linear_step_model(_samples(noise_rel=0.02), device_name="h100_sxm")
     assert evaluate_holdout(fit, _samples(noise_rel=0.02, holdout=True)).coverage >= 0.75
+
+
+def test_every_specsim_kv_dtype_maps_to_something_vllm_accepts():
+    """specsim's dtype names are not vLLM's, and passing them through fails at engine start.
+
+    vLLM's CacheConfig.cache_dtype is a pydantic Literal. "bf16" -- specsim's own spelling
+    everywhere else -- is not in it, so handing it over raises a validation error after
+    the instance has already booted, installed vLLM and downloaded the weights. The map
+    must therefore cover every dtype specsim itself understands, and must never emit a
+    specsim-only name.
+    """
+    from specsim.hw.device import dtype_bytes
+    from specsim.profile.backend import VLLM_KV_CACHE_DTYPE
+
+    # Literal accepted by vllm 0.27.1 CacheConfig.cache_dtype, from its own error message.
+    vllm_accepts = {
+        "auto", "float16", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_inc",
+        "fp8_ds_mla", "int4_per_token_head", "int8_per_token_head",
+        "fp8_per_token_head", "nvfp4",
+    }
+    for specsim_name, vllm_name in VLLM_KV_CACHE_DTYPE.items():
+        assert vllm_name in vllm_accepts, f"{specsim_name} -> {vllm_name} is not accepted"
+        if specsim_name != "auto":
+            dtype_bytes(specsim_name)  # must be a dtype specsim itself understands
+
+    # The KV dtypes the sweep actually uses must be covered.
+    for used in ("bf16", "fp8"):
+        assert used in VLLM_KV_CACHE_DTYPE

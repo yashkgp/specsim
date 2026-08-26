@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
 
             holdout_rows = db.step_samples(run_id, kind="decode", holdout=True)
             if holdout_rows:
-                ho = evaluate_holdout(fit.model, holdout_rows)
+                ho = evaluate_holdout(fit, holdout_rows)
                 print("\n" + ho.summary(target_mape=0.10))
                 result["holdout"] = {"mape": ho.mape, "coverage": ho.coverage,
                                      "n": ho.n_samples}

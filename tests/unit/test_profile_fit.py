@@ -8,8 +8,11 @@ that out at $8.944/h is the expensive way to learn it.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
+from specsim.constants import CI_Z_90
 from specsim.profile.backend import FakeBackend
 from specsim.profile.db import StepSample
 from specsim.profile.fit import (
@@ -181,7 +184,7 @@ def test_unlocked_clocks_widen_intervals():
 
 def test_holdout_mape_is_small_when_the_model_is_right():
     fit = fit_linear_step_model(_samples(noise_rel=0.01), device_name="h100_sxm")
-    result = evaluate_holdout(fit.model, _samples(noise_rel=0.01, holdout=True))
+    result = evaluate_holdout(fit, _samples(noise_rel=0.01, holdout=True))
     assert result.n_samples == 12
     assert result.mape < 0.10, result.summary()
     assert result.meets(0.10)
@@ -204,7 +207,7 @@ def test_holdout_catches_a_wrong_model():
         )
         for b in (3, 12, 48) for ctx in (256, 1024)
     ]
-    result = evaluate_holdout(fit.model, holdout)
+    result = evaluate_holdout(fit, holdout)
     assert result.mape > 0.10
     assert not result.meets(0.10)
 
@@ -230,3 +233,43 @@ def test_singular_design_names_the_cause():
     ]
     with pytest.raises(FitError, match=r"singular|not separable|independently"):
         fit_linear_step_model(samples, device_name="h100_sxm")
+
+
+def test_holdout_coverage_needs_a_prediction_interval_not_a_confidence_interval():
+    """Coverage of a *new observation* must include residual scatter, not just the fit.
+
+    ``forward_time`` propagates coefficient uncertainty, which answers "where is the mean
+    response?". Holdout coverage asks a different question -- "where will the next
+    measurement land?" -- and a fresh measurement carries its own noise on top. The two
+    add in quadrature.
+
+    Getting this wrong is self-concealing: the better the fit, the tighter the
+    mean-response band, and the *worse* coverage gets, so a model that is working
+    perfectly reports a number that looks like a calibration failure. Measured over many
+    independent trials rather than one, because a single 90% interval covering or not is
+    a coin-flip-ish event and would make this test flaky by construction (D-013).
+    """
+    nominal, trials = 0.90, 40
+    covered_pred = covered_mean_only = total = 0
+    for seed in range(trials):
+        fit = fit_linear_step_model(
+            _samples(noise_rel=0.02, seed=seed), device_name="h100_sxm"
+        )
+        for s in _samples(noise_rel=0.02, holdout=True, seed=seed + 5_000):
+            est = fit.model.forward_time(s.batched_tokens, s.kv_tokens)
+            half_mean = max(est.hi - est.mean, est.mean - est.lo)
+            half_pred = math.hypot(half_mean, CI_Z_90 * fit.residual_rel_std * est.mean)
+            total += 1
+            covered_mean_only += est.lo <= s.median_s <= est.hi
+            covered_pred += est.mean - half_pred <= s.median_s <= est.mean + half_pred
+
+    mean_only = covered_mean_only / total
+    prediction = covered_pred / total
+    assert prediction > mean_only + 0.20, (
+        f"prediction interval {prediction:.0%} should be much wider-covering than the "
+        f"mean-response interval {mean_only:.0%}"
+    )
+    assert 0.80 <= prediction <= 0.99, f"nominal {nominal:.0%}, got {prediction:.0%}"
+    # And the shipped path must be the corrected one.
+    fit = fit_linear_step_model(_samples(noise_rel=0.02), device_name="h100_sxm")
+    assert evaluate_holdout(fit, _samples(noise_rel=0.02, holdout=True)).coverage >= 0.75

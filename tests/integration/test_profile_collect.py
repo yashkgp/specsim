@@ -174,7 +174,7 @@ def test_end_to_end_sweep_then_fit_recovers_the_backend(env):
         assert fit.model.c_compute.mean == pytest.approx(2.2e-05, rel=0.05)
 
         holdout = evaluate_holdout(
-            fit.model, db.step_samples(run_id, kind="decode", holdout=True)
+            fit, db.step_samples(run_id, kind="decode", holdout=True)
         )
         assert holdout.meets(0.10), holdout.summary()
 

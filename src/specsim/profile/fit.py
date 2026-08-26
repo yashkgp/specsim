@@ -23,6 +23,7 @@ already records for CI propagation, arriving by a different route.
 from __future__ import annotations
 
 import math
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -47,6 +48,13 @@ class FitResult:
     n_samples: int
     r_squared: float
     residual_std_s: float
+    residual_rel_std: float
+    """Standard deviation of the *relative* residuals, ``(y - yhat) / yhat``.
+
+    Relative rather than absolute because step-time noise is multiplicative, which is
+    the same fact that forced weighted least squares (D-013). This is the scale a
+    prediction interval for a new observation has to add.
+    """
     mape_in_sample: float
     """Mean absolute percentage error on the rows the fit used. A floor, not a claim."""
 
@@ -177,6 +185,8 @@ def fit_linear_step_model(
     ss_res = sum(r * r for r in resid)
     r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 1.0
     mape = sum(abs(r / y) for r, y in zip(resid, ys, strict=True) if y > 0) / len(ys)
+    rels = [r / y for r, y in zip(resid, ys, strict=True) if y > 0]
+    rel_std = statistics.pstdev(rels) if len(rels) > 1 else 0.0
 
     widen = 1.0 if clocks_locked else UNLOCKED_CLOCK_CI_WIDENING
 
@@ -204,6 +214,7 @@ def fit_linear_step_model(
         n_samples=len(rows),
         r_squared=r_squared,
         residual_std_s=resid_std,
+        residual_rel_std=rel_std,
         mape_in_sample=mape,
     )
 
@@ -236,12 +247,15 @@ class HoldoutResult:
         )
 
 
-def evaluate_holdout(model: LinearStepModel, holdout: Sequence[StepSample]) -> HoldoutResult:
+def evaluate_holdout(fit: FitResult, holdout: Sequence[StepSample]) -> HoldoutResult:
     """Score a fitted model against points it never saw.
 
     In-sample MAPE measures how flexible three parameters are. This measures whether the
     roofline decomposition is the right *shape*, which is the only version of the claim
     VALIDATION.md is allowed to make.
+
+    Takes the whole :class:`FitResult` rather than just the model because coverage needs
+    the residual scale as well as the coefficients -- see below.
     """
     if not holdout:
         raise FitError("no holdout samples supplied")
@@ -251,10 +265,20 @@ def evaluate_holdout(model: LinearStepModel, holdout: Sequence[StepSample]) -> H
     worst = 0.0
     worst_point = (0, 0)
     for s in holdout:
-        est = model.forward_time(s.batched_tokens, s.kv_tokens)
+        est = fit.model.forward_time(s.batched_tokens, s.kv_tokens)
         err = abs(est.mean - s.median_s) / s.median_s
         errs.append(err)
-        if est.lo <= s.median_s <= est.hi:
+        # Coverage is asked of a *new observation*, so the interval must be a prediction
+        # interval, not a confidence interval for the mean response. forward_time
+        # propagates coefficient uncertainty only; a fresh measurement also carries its
+        # own scatter, and the two add in quadrature. Omitting the residual term made a
+        # well-fitted model report 11% coverage for a nominal 90% interval -- the fit was
+        # so good that the mean-response band collapsed below the noise it was being
+        # judged against. Relative, because the noise is multiplicative (D-013).
+        half_mean = max(est.hi - est.mean, est.mean - est.lo)
+        half_resid = CI_Z_90 * fit.residual_rel_std * est.mean
+        half = math.hypot(half_mean, half_resid)
+        if est.mean - half <= s.median_s <= est.mean + half:
             inside += 1
         if err > worst:
             worst = err

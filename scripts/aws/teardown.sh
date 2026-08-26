@@ -76,9 +76,13 @@ teardown_one() {
   if [[ -n "${BUCKET:-}" ]]; then
     if command aws --profile "$profile" --region "$bregion" \
          s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
+      # Count results only. launch.sh puts its own source archive under src/, and that is
+      # not something worth refusing to delete -- it is a copy of a commit we already
+      # have. Guarding it would mean every teardown needs FORCE=1, which would train us
+      # to pass FORCE=1 reflexively and defeat the check for real results.
       local n
       n=$(command aws --profile "$profile" --region "$bregion" s3 ls "s3://$BUCKET/" \
-            2>/dev/null | wc -l | tr -d ' ')
+            --recursive 2>/dev/null | awk '$4 !~ /^src\// {print}' | wc -l | tr -d ' ')
       if [[ "$n" != "0" ]]; then
         echo "  NOTE: $BUCKET holds $n object(s); download them before this deletes them:"
         echo "        aws --profile $profile --region $bregion s3 sync s3://$BUCKET/ ./results/"

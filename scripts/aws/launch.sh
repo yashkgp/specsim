@@ -119,6 +119,19 @@ aws s3api put-public-access-block --bucket "$BUCKET" \
   --public-access-block-configuration \
   "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true" >/dev/null
 
+# --- source archive -------------------------------------------------------------------
+# 'git archive HEAD' rather than the working tree: what runs on the GPU is then exactly a
+# named commit, so a result can be traced back to the code that produced it. Uncommitted
+# changes are deliberately excluded -- silently measuring un-recorded code would make the
+# resulting ProfileDB unreproducible.
+SRC_TGZ=$(mktemp -t specsim-src).tar.gz
+( cd "$(dirname "$0")/../.." && git archive --format=tar.gz -o "$SRC_TGZ" HEAD )
+SRC_COMMIT=$(cd "$(dirname "$0")/../.." && git rev-parse --short HEAD)
+aws s3 cp "$SRC_TGZ" "s3://${BUCKET}/src/specsim.tar.gz" --region "$BUCKET_REGION" >/dev/null
+rm -f "$SRC_TGZ"
+echo "  source     : HEAD $SRC_COMMIT -> s3://${BUCKET}/src/specsim.tar.gz"
+echo "SRC_COMMIT=$SRC_COMMIT" >>"$MANIFEST"
+
 # --- instance role: write to exactly one prefix, read exactly one secret ---------------
 TRUST='{"Version":"2012-10-17","Statement":[{"Effect":"Allow",
   "Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
@@ -139,7 +152,7 @@ if [[ -n "$HF_SECRET_NAME" ]]; then
 fi
 aws iam put-role-policy --role-name "$ROLE" --policy-name inline \
   --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[
-    {\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\"],
+    {\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\"],
      \"Resource\":\"arn:aws:s3:::${BUCKET}/*\"}${SECRET_STMT}]}" >/dev/null
 record ROLE_POLICY inline
 
@@ -159,6 +172,19 @@ set -x
 
 # Hard cap, independent of anything the sweep does. Fires even if Python hangs.
 ( sleep $((HARD_CAP_MIN * 60)); shutdown -h now ) &
+
+# Ship the log every 2 min so a failure is visible while it is still cheap to act on.
+# There is deliberately no inbound access to this box, so without this the only report
+# arrives after the run ends -- which is how a 90-second venv failure cost a full launch
+# cycle to diagnose. Scrubbed on every upload, not just the final one, because a partial
+# log is exactly as capable of carrying a credential as a complete one.
+( while :; do
+    sleep 120
+    sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log \
+      > /opt/progress.log 2>/dev/null
+    aws s3 cp /opt/progress.log s3://${BUCKET}/progress.log --region $BUCKET_REGION \
+      >/dev/null 2>&1 || true
+  done ) &
 
 # Lock clocks. Not an optimisation -- unlocked clocks drift, and drift invalidates the
 # reported intervals rather than widening them (DECISIONS.md D-013).
@@ -198,10 +224,29 @@ if [ -n "$HF_SECRET_NAME" ]; then
   fi
 fi
 
+# The DLAMI base image ships python3.10 without ensurepip, so 'python3 -m venv' fails --
+# and it fails *non-fatally*, leaving every later /opt/venv/bin/... call to die on "No
+# such file or directory". Install the package and check the interpreter exists before
+# relying on it.
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq python3-venv python3-dev build-essential
 python3 -m venv /opt/venv
+if [ ! -x /opt/venv/bin/python ]; then
+  echo "ERROR: venv creation failed; nothing downstream can work. Aborting."
+  sed -E 's/hf_[A-Za-z0-9]{20,}/hf_***REDACTED***/g' /var/log/specsim.log > /opt/abort.log
+  aws s3 cp /opt/abort.log s3://${BUCKET}/ --region $BUCKET_REGION || true
+  shutdown -h now
+fi
 /opt/venv/bin/pip install -q -U pip
 /opt/venv/bin/pip install -q "vllm==0.27.1" datasets
-git clone --depth 1 $SPECSIM_REPO /opt/specsim
+
+# Source arrives via S3, not git clone. The repo is private, the instance has no GitHub
+# credentials, and it must not have any -- a deploy key or PAT on a throwaway box in a
+# production account is a worse problem than the one it solves. launch.sh uploads a
+# 'git archive' of HEAD, so what runs is exactly a recorded commit.
+aws s3 cp s3://${BUCKET}/src/specsim.tar.gz /tmp/specsim.tar.gz --region $BUCKET_REGION
+mkdir -p /opt/specsim && tar xzf /tmp/specsim.tar.gz -C /opt/specsim
 /opt/venv/bin/pip install -q -e /opt/specsim
 
 /opt/venv/bin/python -m specsim.profile \

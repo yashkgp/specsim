@@ -46,7 +46,12 @@ REGION="$BUCKET_REGION"   # used for bucket + pricing lookups until an instance 
 # measured entry. What it cannot do is validate the H100 efficiency factors, so the two
 # outcomes are recorded differently. 8 vCPU rather than g6e.xlarge's 4: vLLM's startup is
 # CPU-bound and 4 cores makes model loading slow enough to eat the budget.
-INSTANCE_TYPES="${INSTANCE_TYPES:-p5.4xlarge g6e.2xlarge}"
+# Every g6e size carries exactly one L40S; only vCPU and host RAM differ. They are
+# therefore interchangeable for a single-GPU sweep, and listing several multiplies the
+# capacity pool for an identical measurement. Ordered by how comfortably each runs vLLM's
+# CPU-bound startup, not by price: g6e.xlarge's 4 vCPUs make model loading slow enough to
+# eat budget, so it is the last resort despite being the cheapest.
+INSTANCE_TYPES="${INSTANCE_TYPES:-p5.4xlarge g6e.2xlarge g6e.4xlarge g6e.xlarge}"
 CEILING_USD="${CEILING_USD:-18.00}"    # hard ceiling; $2 of a $20 budget held back
 
 # specsim's device name for each instance type. Wrong device = wrong datasheet peaks =
@@ -70,8 +75,9 @@ rate_for() {
     p5.4xlarge:ap-northeast-1) echo 8.600 ;;
     p5.4xlarge:eu-west-2)   echo 8.944  ;;
     p5.4xlarge:sa-east-1)   echo 11.558 ;;
-    g6e.2xlarge:us-*)       echo 2.242  ;;
     g6e.xlarge:us-*)        echo 1.861  ;;
+    g6e.2xlarge:us-*)       echo 2.242  ;;
+    g6e.4xlarge:us-*)       echo 3.004  ;;
     *)                      echo ""     ;;   # unpriced: refuse, do not guess cheap
   esac
 }

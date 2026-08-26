@@ -21,12 +21,17 @@ from specsim.profile.backend import FakeBackend
 from specsim.profile.collect import (
     DEFAULT_ORDER,
     FIT,
+    FIT_BATCHES,
+    FIT_CONTEXTS,
+    GEN_TOKENS,
     HOLDOUT,
     KV_BLOCKS,
+    KV_CAPACITY_SAFETY,
     PREFILL,
     REJECTION,
     BudgetGuard,
     collect,
+    kv_capacity_tokens,
 )
 from specsim.profile.db import ProfileDB
 from specsim.profile.fit import evaluate_holdout, fit_linear_step_model
@@ -64,8 +69,15 @@ def test_full_sweep_collects_every_stage(env):
         )
         assert report.stages_cut == []
         assert set(report.stages_completed) == {s.name for s in DEFAULT_ORDER}
-        # 9 batches x 4 contexts x 2 kv dtypes
-        assert report.taken["decode"] == 9 * 4 * 2 + 4 * 3
+        # 9 batches x 4 contexts x 2 kv dtypes for the fit, 4 x 3 for the holdout, less
+        # the points whose KV cannot fit on this device. The grid deliberately extends
+        # past what one GPU holds; those points are dropped rather than measured as a
+        # smaller batch (D-015). On an H100: 4 of the 36 bf16 fit points, but only 2 of
+        # the fp8 ones -- fp8 KV is half the bytes per token, so it fits strictly more.
+        # That asymmetry is the check that capacity is really being consulted per dtype
+        # rather than a fixed batch ceiling being applied.
+        assert report.infeasible == {"fit": 4 + 2, "holdout": 1}
+        assert report.taken["decode"] == (36 - 4) + (36 - 2) + (12 - 1)
         assert report.taken["prefill"] == 5 * 3
         assert report.taken["kv_blocks"] == 6
         assert report.taken["verify"] == 4 * 5
@@ -242,3 +254,39 @@ def test_domain_transfer_ratio_detects_a_non_transferable_proposer(env):
         )
     assert domain_transfer_ratio(results, "ngram") == pytest.approx(4.13, abs=0.15)
     assert domain_transfer_ratio(results, "eagle3") == pytest.approx(1.00, abs=0.05)
+
+
+def test_points_exceeding_kv_capacity_are_dropped_not_measured(env):
+    """A point whose KV does not fit must be dropped, not silently mismeasured.
+
+    vLLM's ``generate`` accepts any number of prompts and runs them in waves when they
+    do not all fit, returning a time that divides out to a *smaller* batch than the one
+    asked for -- recorded under the larger batch's label. No exception is raised, so the
+    only defence is refusing to ask. Four of the 36 fit points exceed even an H100's KV
+    capacity for Llama-3.1-8B, so this is not specific to a small fallback device.
+    """
+    model, device, path = env
+    limit = KV_CAPACITY_SAFETY * kv_capacity_tokens(model, device, "bf16")
+    over = [
+        (b, c)
+        for b in FIT_BATCHES
+        for c in FIT_CONTEXTS
+        if b * (c + GEN_TOKENS // 2) > limit
+    ]
+    assert over, "grid no longer has an infeasible point; this test would prove nothing"
+
+    backend = FakeBackend()
+    with ProfileDB.open(path) as db:
+        run_id = _start(db, backend)
+        report = collect(
+            backend, db, run_id=run_id, model=model, device=device,
+            budget=_generous(), kv_dtypes=("bf16",), verbose=False,
+        )
+        # Dropped, and absent from the DB -- not merely flagged in the report.
+        stored = {(r.batched_tokens, r.kv_tokens)
+                  for r in db.step_samples(run_id, kind="decode", holdout=False)}
+
+    assert report.infeasible["fit"] == len(over)
+    for b, c in over:
+        assert (b, b * (c + GEN_TOKENS // 2)) not in stored
+    assert "exceeds device KV capacity" in report.summary()

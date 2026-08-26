@@ -113,6 +113,13 @@ class CollectReport:
     resumed: int = 0
     stages_completed: list[str] = field(default_factory=list)
     stages_cut: list[str] = field(default_factory=list)
+    infeasible: dict[str, int] = field(default_factory=dict)
+    """Points dropped because their KV footprint exceeds the device, per stage.
+
+    Tracked separately from ``skipped`` (which means "ran out of budget"): a budget skip
+    is recoverable by paying more, an infeasible point is not measurable on this device at
+    all and never will be.
+    """
     worst_prediction_error: float = 0.0
     worst_point: tuple[int, int] = (0, 0)
 
@@ -124,6 +131,9 @@ class CollectReport:
             lines.append(f"  {stage:10} {n:4d} points{suffix}")
         if self.resumed:
             lines.append(f"  resumed: {self.resumed} points already in the DB were skipped")
+        if self.infeasible:
+            detail = ", ".join(f"{s}: {n}" for s, n in self.infeasible.items())
+            lines.append(f"  dropped, exceeds device KV capacity: {detail}")
         if self.stages_cut:
             # Naming what was NOT measured is the point -- a silent cap reads as
             # "covered everything" when it did not.
@@ -166,6 +176,23 @@ def predict_step_s(
         sm, max(1, batched_tokens), max(1, kv_tokens // max(1, batched_tokens)),
         model=model, device=device, cfg=cfg,
     ).mean
+
+
+KV_CAPACITY_SAFETY = 0.95
+"""Fraction of the conservative KV-capacity estimate a timing point may occupy.
+
+Below 1.0 because vLLM needs free blocks to schedule at all, and because the capacity
+estimate inherits ACTIVATION_REL_UNCERTAINTY. The low end of the interval is used, not
+the mean: overestimating capacity produces a silently wrong measurement, while
+underestimating it only drops a point.
+"""
+
+
+def kv_capacity_tokens(model: ModelSpec, device: DeviceSpec, kv_dtype: str) -> float:
+    """Largest KV footprint, in tokens, that fits on one GPU at this configuration."""
+    from specsim.cost.memory import compute_budget
+
+    return compute_budget(model, device, _cfg(model, kv_dtype)).max_kv_tokens.lo
 
 
 def _decode_points(
@@ -237,6 +264,18 @@ def collect(
                 key = ("decode", 1, kv_dtype, batch, kv_tokens)
                 if key in already:
                     report.resumed += 1
+                    continue
+                # A point whose KV does not fit is not a slow point, it is a different
+                # point: vLLM admits as many sequences as it has blocks for and runs the
+                # rest in later waves, so the wall time divides out to a step time for a
+                # batch smaller than the one requested -- recorded under the label of the
+                # batch we asked for. That silently corrupts c_compute. Four of the 36
+                # fit points exceed even an H100's KV capacity at this model, so this is
+                # not a fallback-device concern (D-015).
+                if kv_tokens > KV_CAPACITY_SAFETY * kv_capacity_tokens(model, device, kv_dtype):
+                    report.infeasible[stage.name] = report.infeasible.get(stage.name, 0) + 1
+                    note(f"    b={batch:<4} kv={kv_tokens:<8} {kv_dtype:<5} "
+                         f"SKIPPED: exceeds KV capacity, would measure a smaller batch")
                     continue
                 est = predict_step_s(
                     model, device, batched_tokens=batch, kv_tokens=kv_tokens, kv_dtype=kv_dtype

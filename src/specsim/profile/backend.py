@@ -35,6 +35,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
+from specsim.constants import VLLM_BLOCK_SIZE_TOKENS
+
 
 @dataclass(frozen=True)
 class StepTiming:
@@ -223,6 +225,7 @@ class VllmBackend:
             seed=seed,
         )
         self._token_id = 1000  # arbitrary in-vocabulary id; content is irrelevant to timing
+        self._max_num_seqs = max_num_seqs
 
     @property
     def vllm_version(self) -> str:
@@ -269,9 +272,31 @@ class VllmBackend:
         self._llm.generate(prompts, params, use_tqdm=False)
         return time.perf_counter() - start
 
+    def _require_single_wave(self, *, batch: int, kv_tokens: int) -> None:
+        """Refuse a point vLLM would have to run in more than one wave.
+
+        ``generate`` accepts any number of prompts and quietly runs them in waves when
+        they do not all fit, so a too-large point returns a perfectly plausible number
+        that describes a smaller batch than the caller asked for. There is no error to
+        catch, which is why this has to be checked up front. ``collect`` filters these
+        out already; this is the backstop that makes a filtering mistake loud.
+        """
+        if batch > self._max_num_seqs:
+            raise RuntimeError(
+                f"batch {batch} exceeds max_num_seqs {self._max_num_seqs}: vLLM would run "
+                "this in waves and the result would describe a smaller batch."
+            )
+        capacity = self.num_gpu_blocks * VLLM_BLOCK_SIZE_TOKENS
+        if kv_tokens > capacity:
+            raise RuntimeError(
+                f"point needs {kv_tokens:,} KV tokens but this GPU has {capacity:,}. "
+                "vLLM would schedule a subset and the measurement would be mislabelled."
+            )
+
     def time_decode_step(self, *, batch: int, prompt_len: int, gen_tokens: int) -> StepTiming:
         if gen_tokens < 2:
             raise ValueError("gen_tokens must be at least 2 for the difference to isolate decode")
+        self._require_single_wave(batch=batch, kv_tokens=batch * (prompt_len + gen_tokens))
         t1 = self._generate_seconds(batch=batch, prompt_len=prompt_len, max_tokens=1)
         tt = self._generate_seconds(batch=batch, prompt_len=prompt_len, max_tokens=gen_tokens)
         per_step = (tt - t1) / (gen_tokens - 1)

@@ -232,3 +232,41 @@ What that changes:
 
 Retrying for an H100 later is worth doing, and the launcher tries every H100 zone before
 falling back, so it costs nothing to leave in place.
+
+## D-015 — the sweep grid asked for points no single GPU can hold
+
+Found while checking whether an H100-sized grid was safe to run on the smaller fallback
+device. It was not safe on either.
+
+`FIT_BATCHES` reaches 256 and `FIT_CONTEXTS` reaches 8192, so the largest point requests
+256 x 8224 = 2.1M tokens of KV cache — about 276 GB at Llama-3.1-8B's 128 KiB per token.
+An H100 80GB holds roughly 410k tokens after weights and activations. Four of the 36 bf16
+fit points, and one of the 12 holdout points, exceed that. On the L40S it is six and three.
+
+The failure mode is the dangerous kind. `LLM.generate` accepts any number of prompts and
+admits as many as it has blocks for, running the rest in later waves. Nothing raises. The
+wall time divided by `GEN_TOKENS - 1` is then a step time for whatever batch actually ran
+concurrently, stored under the label of the batch that was requested. `c_compute` is fitted
+against `batched_tokens`, so mislabelled large-batch points bias precisely the coefficient
+the largest points are there to determine.
+
+`FakeBackend` cannot catch this: it synthesises a time for any (batch, kv) pair, because it
+models arithmetic rather than a device with finite memory. This is the first defect in the
+profile layer that a fake backend was structurally unable to find, which is worth
+remembering — the harness proved three things before this and none of them were about
+capacity.
+
+Two guards, deliberately redundant:
+
+- `collect` consults specsim's own memory model and drops any point above
+  `KV_CAPACITY_SAFETY` (0.95) of the *low* end of the KV-capacity estimate. The low end,
+  because overestimating capacity yields a silently wrong measurement while underestimating
+  it only costs a data point. Drops are counted in `SweepReport.infeasible`, separately
+  from budget skips: a budget skip is recoverable by paying more, an infeasible point is
+  not measurable on that device at all.
+- `VllmBackend._require_single_wave` refuses a point that exceeds `max_num_seqs` or vLLM's
+  reported block count, so a filtering mistake fails loudly instead of returning a number.
+
+The grid keeps the oversized points rather than trimming them: they are feasible on larger
+devices, and which points survive is a property of the device being measured, not of the
+grid. Both counts appear in the sweep summary so a DB never implies coverage it lacks.

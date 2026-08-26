@@ -17,7 +17,14 @@ teardown_one() {
   [[ -f "$manifest" ]] || { echo "no such manifest: $manifest" >&2; return 1; }
   # shellcheck disable=SC1090
   source "$manifest"
-  local profile="${PROFILE:-prod}"
+  # The manifest records which profile created the resources. Falling back to a guessed
+  # profile name would point a delete loop at whichever account that name happens to mean
+  # on the machine running it, so an unrecorded profile is an error, not a default.
+  local profile="${PROFILE:-${AWS_PROFILE_NAME:-}}"
+  if [[ -z "$profile" ]]; then
+    echo "$manifest records no PROFILE; set AWS_PROFILE_NAME to say which account to delete from" >&2
+    return 1
+  fi
   # The instance and the bucket can be in different regions: p5 capacity dictated where
   # the instance went, while the bucket stays put so one run means one bucket.
   local region="${INSTANCE_REGION:-${REGION:-eu-west-2}}"

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Launch one p5.4xlarge (1x H100 80GB SXM) in eu-west-2, run the Tier-A sweep
-# unattended, upload the ProfileDB to S3, and self-terminate.
+# Rent one GPU instance, run the Tier-A profiling sweep unattended, upload the ProfileDB
+# to S3, and self-terminate. Tries H100 first and falls back to L40S (see INSTANCE_TYPES).
+#
+# This is the script that produced validate/self_measured/. It is kept in the repo because
+# the measurement is only reproducible if the harness is -- but it creates billable
+# resources in whatever AWS account it is pointed at. Read it before running it.
 #
 # Design constraints, in the order they mattered:
 #
@@ -18,16 +22,19 @@
 #   HF_SECRET_NAME=<secretsmanager name holding the HF token> ./launch.sh
 set -euo pipefail
 
-PROFILE="${AWS_PROFILE_NAME:-prod}"
+# No default: this script creates billable resources, so it must never guess which
+# account to bill. Set AWS_PROFILE_NAME explicitly.
+PROFILE="${AWS_PROFILE_NAME:?set AWS_PROFILE_NAME to the aws-cli profile to bill}"
 # Regions to try, cheapest and largest pool first.
 #
 # The US regions are both cheaper and far bigger: p5.4xlarge is offered in 13 AZs across
 # us-east-1 (6), us-west-2 (4) and us-east-2 (3) at $6.88/h, against 8 AZs in
 # Asia/Europe at $8.26-$8.94. An earlier version of this script only tried the
-# non-US regions -- that was simply a mistake, not a constraint. The role name is
-# The assumed-role name carried a region hint that read like a boundary, but a DryRun in
-# us-east-1 returns "would have succeeded", and the on-demand P quota there is 768 vCPUs
-# against the 16 a p5.4xlarge needs. Nothing about this account is EU-scoped.
+# non-US regions -- that was simply a mistake, not a constraint. The assumed-role name
+# carried a region hint that read like a hard boundary; it was not one. Check with a
+# DryRun RunInstances before believing a naming convention: ours returned "would have
+# succeeded" in us-east-1, where the on-demand P quota was 768 vCPUs against the 16 a
+# p5.4xlarge needs.
 #
 # Sao Paulo stays out by default at $11.56/h: the run would cost $18.38 of a $20 budget.
 REGIONS="${REGIONS:-us-east-1 us-west-2 us-east-2 ap-south-1 ap-northeast-1 eu-west-2}"

@@ -318,6 +318,13 @@ python -m specsim.profile --fake ...     # dry-run the whole pipeline with no GP
 V1 spec turned out to be wrong, with the evidence that changed it — including the four
 defects the GPU run exposed and the three launches that failed before it.
 
+**The vLLM pin is a decision, not neglect.** specsim replicates the scheduler behaviour and
+CLI surface of exactly one version. That is 0.27.1 while upstream is at 0.28.0, because
+moving it means re-reading `vllm/v1/core/sched/scheduler.py` and regenerating the
+flag-schema snapshot that emitted flags are checked against — work that has to be done
+deliberately or not at all. CI re-checks upstream on every push and annotates the run when
+the gap opens, so it cannot quietly become an oversight (D-008).
+
 ## License
 
 Apache-2.0. See [`CITATIONS.md`](CITATIONS.md) for the provenance of every third-party

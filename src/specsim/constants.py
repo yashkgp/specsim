@@ -1,9 +1,10 @@
 """Every magic constant in specsim, with the experiment or citation behind it.
 
-The spec requires that no tuned number be scattered through the code. With no GPU of our
-own (DECISIONS.md D-006), most of these cite a paper or vLLM's own source rather than a
-measurement we made -- and where a constant is genuinely unfitted, it says so and carries
-a wide interval instead of pretending to precision.
+The spec requires that no tuned number be scattered through the code. These cite a paper,
+a datasheet, or vLLM's own source rather than a measurement we made: specsim has profiled
+one GPU, and it is an L40S, while everything below describes an H100 (DECISIONS.md D-014).
+Where a constant is genuinely unfitted, it says so and carries a wide interval instead of
+pretending to precision.
 """
 
 from __future__ import annotations
@@ -126,6 +127,12 @@ Per spec section 3.2. Applies to contributed DBs whose metadata reports
 # IMPORTANT: calibrated on ONE (model, device, workload) point. Applying them to other
 # hardware is extrapolation, and specsim marks it as such rather than pretending the
 # calibration transfers.
+#
+# That used to be a principled hunch. It is now measured. The L40S sweep (D-019) puts
+# HBM_KV_READ_EFFICIENCY at 0.764 against the 0.996 below, while HBM_WEIGHT_READ_EFFICIENCY
+# goes the other way, 0.815 -> 0.920. The two terms move in OPPOSITE directions between
+# these devices, so there is no scalar "device X is n% of an H100" correction to be had --
+# which is why load_device() refuses uncalibrated hardware instead of scaling these.
 # ---------------------------------------------------------------------------
 
 HBM_KV_READ_EFFICIENCY = 0.996

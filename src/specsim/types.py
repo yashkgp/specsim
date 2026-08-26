@@ -6,10 +6,12 @@ Two rules are enforced here rather than by convention:
    :class:`Estimate` carrying a 90% interval. If a quantity cannot be given an interval,
    it may not be printed as a prediction.
 2. **Every number says where it came from.** :class:`Fidelity` records *how* it was
-   derived; :class:`Provenance` records *whose measurement* backs it. specsim v0.1 has
-   no self-measured points at all (see DECISIONS.md D-006), so fidelity alone would be
-   misleading -- an ``INTERPOLATED`` estimate fitted to someone else's published H100
-   numbers is not the same claim as one fitted to our own profiling run.
+   derived; :class:`Provenance` records *whose measurement* backs it. Fidelity alone
+   would be misleading -- an ``INTERPOLATED`` estimate fitted to someone else's published
+   H100 numbers is not the same claim as one fitted to our own profiling run. specsim has
+   measured exactly one device itself, and it is not the H100 whose operator model ships
+   in :mod:`specsim.constants` (DECISIONS.md D-014), so the two axes disagree constantly
+   and are meant to.
 
 CI propagation treats component errors as independent: half-widths combine in
 quadrature for sums, scale linearly for scalar products, and combine in relative
@@ -46,7 +48,13 @@ class Provenance(IntEnum):
     """Whose measurement backs a number. Ordered weakest-last, so ``max()`` composes."""
 
     SELF_MEASURED = 0
-    """Profiled on our own hardware. Unused in v0.1 -- reserved for when a GPU exists."""
+    """Profiled on our own hardware.
+
+    One device so far: the L40S sweep in ``specsim/validate/self_measured/``, listed by
+    ``specsim info``. No shipped coefficient carries this tag yet -- the sweep validated
+    the *shape* of the step model on hardware it was never fitted to (2.00% held-out
+    MAPE), not the H100 constants it is fitted to.
+    """
 
     THIRD_PARTY = 1
     """Fitted to a published third-party measurement. Requires a citation in CITATIONS.md."""

@@ -3,8 +3,13 @@
 Every `THIRD_PARTY` number in specsim carries one or more source keys. This file resolves
 them. If a number has no key here, it may not be printed as a prediction.
 
-specsim v0.1 contains **no self-measured data**. The `SELF_MEASURED` provenance tier is
-empty by construction — see [DECISIONS.md](DECISIONS.md) D-006.
+specsim's `SELF_MEASURED` tier holds exactly one device — an L40S sweep, shipped in
+`src/specsim/validate/self_measured/`. **Nothing in this file comes from it.** Every
+constant below is still a datasheet figure or someone else's published measurement,
+because the device that got measured is not the H100 they describe: no H100 was
+obtainable to rent (see [DECISIONS.md](DECISIONS.md) D-014). Where the L40S run *did*
+change something, it is a correction rather than a source — `l40s.yaml` had NVIDIA's
+with-sparsity FLOPS where every other device file uses dense (D-019).
 
 ---
 

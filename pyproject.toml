@@ -46,7 +46,7 @@ packages = ["src/specsim"]
 # ---------------------------------------------------------------------------
 # The vLLM version whose scheduler and CLI surface this release replicates.
 # Bumping this requires re-generating the flag-schema snapshot and re-reading
-# vllm/v1/core/sched/scheduler.py. See DECISIONS.md D-007.
+# vllm/v1/core/sched/scheduler.py. See DECISIONS.md D-008.
 # ---------------------------------------------------------------------------
 [tool.specsim]
 replicates_vllm = "0.27.1"

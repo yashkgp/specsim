@@ -190,21 +190,31 @@ mostly is not evidence:
 
 Three-for-three is far too little to distinguish correct calibration from intervals that
 are simply too wide. For reference, even with perfectly calibrated 90% intervals, seeing
-0 of 11 outside would happen about 31% of the time. **The spec's 0.85–0.95 coverage target
-is not meaningfully testable at this sample size, and specsim does not claim to have met
-it.** Measuring it properly needs a sweep we have no hardware for.
+0 of 11 outside would happen about 31% of the time.
+
+The L40S sweep adds **9 held-out step-time points, 9 of 9 covered** — genuinely
+informative, since each is a prediction interval for an observation the fit never saw. It
+does not rescue the number. Twelve informative points with zero misses is what perfectly
+calibrated 90% intervals produce 28% of the time, so the test still cannot separate
+"correct" from "too wide", and the two sets are not poolable anyway: one is third-party
+speedup on H100, the other self-measured step time on L40S.
+
+**The spec's 0.85–0.95 coverage target is still not meaningfully testable at this sample
+size, and specsim does not claim to have met it.** What would settle it is a sweep with
+enough held-out points to put a useful interval on the coverage itself — roughly 100, or
+about $2 more of L40S time than the run that produced these nine.
 
 ---
 
 ## Not claimed
 
-The spec's own targets that v0.1 cannot honestly report:
+The spec's own targets specsim still cannot honestly report:
 
 | Spec target | Status |
 |---|---|
 | Top-1 ranking within 5% of measured best (P0) | **Not claimed.** We have no measured best config of our own to compare against. |
 | Spearman ρ ≥ 0.90 on config ranking (P0) | **Not claimed.** Same reason — there is no measured ranking to correlate with. |
-| Step-time MAPE ≤ 10% decode / ≤ 8% prefill (P1) | **Not claimed.** No self-measured step times exist. The published coefficients we compare against are a fit, not a per-point measurement, and we calibrated to them. |
+| Step-time MAPE ≤ 10% decode / ≤ 8% prefill (P1) | **Decode: met, on the L40S only** — 2.00% held out (n=9), see above. **Prefill: not claimed** — the 15 prefill points were spent backing out the compute term, none held out. Neither says anything about the H100 numbers specsim ships, which are a published fit we calibrated to rather than a per-point measurement. |
 | Crossover-QPS error ≤ 20% (P0) | **Not claimed.** No published crossover measurement exists to compare against — SpecDecode-Bench find no net-negative crossover in their range at all. |
 | CI calibration 0.85–0.95 (P1) | **Not claimed** at this sample size. See above. |
 
@@ -214,9 +224,13 @@ The spec's own targets that v0.1 cannot honestly report:
 
 Concretely, worst first.
 
-1. **Nothing was measured by us.** Every coefficient traces to a datasheet or someone
-   else's published fit. The most likely failure mode is not a wrong formula but a right
-   formula calibrated on a workload unlike yours.
+1. **No coefficient specsim ships was measured by us.** One device has been profiled and
+   it is an L40S; every constant in `constants.py` describes an H100 and traces to a
+   datasheet or someone else's published fit. The most likely failure mode is therefore
+   not a wrong formula but a right formula calibrated on a workload unlike yours — and
+   the L40S run is direct evidence that the *formula* is the sturdier half (2.00% held
+   out on hardware it was never fitted to) while the *constants* are the fragile one
+   (item 12).
 
 2. **The efficiency factors are calibrated at exactly one point** — Llama-3.1-8B, H100,
    instructcoder, tp=1, batch 1–64. Applying them to another model or dtype is

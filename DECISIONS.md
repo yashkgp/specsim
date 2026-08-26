@@ -79,7 +79,12 @@ specsim's contribution is restated accordingly: **vLLM's documentation gives an 
 table and no methodology for choosing the numbers.** specsim computes the table. The README
 launches on that, not on the curve.
 
-## D-006 — No self-measured data; refusal is the default
+## D-006 — No self-measured data; refusal is the default (partly superseded by D-014)
+
+**Superseded in one respect only.** A $20 budget later bought forty minutes of L40S time,
+so the `SELF_MEASURED` tier is no longer empty. Everything else below still holds: no
+H100 was obtainable, so every coefficient specsim *ships* is still third-party, and
+refusal is still the default on uncalibrated hardware. The original reasoning follows.
 
 Built on macOS/arm64 with no GPU and, by explicit choice, no GPU spend. Consequences:
 
@@ -152,12 +157,18 @@ be contradicting the best available measurement. specsim therefore separates two
   regime label alongside its estimate and declines to claim net-negative for head-style
   proposers outside memory pressure.
 
-## D-011 — Private until validated; the README banner is the gate
+## D-011 — Private until validated; the README banner is the gate (gate met)
 
-The repository is private. It goes public only when [VALIDATION.md](VALIDATION.md) has real
-numbers and its "Where specsim is wrong" section is written — mirroring the spec's own kill
-criteria. Until then the README carries a pre-validation banner and its example output is
-labelled a format illustration.
+The repository was private. It goes public only when [VALIDATION.md](VALIDATION.md) has
+real numbers and its "Where specsim is wrong" section is written — mirroring the spec's own
+kill criteria. Until then the README carries a pre-validation banner and its example output
+is labelled a format illustration.
+
+**Status: gate met.** VALIDATION.md carries two out-of-sample published anchors at +4.1%
+and +4.0%, thirteen "where specsim is wrong" entries, and a self-measured section. The
+banner and the format-illustration labels are gone because the output blocks are now pasted
+from the current binary. What going public then required in its own right — an audit of
+history rather than of `HEAD` — is D-020.
 
 **Kill criterion, decided in advance:** if specsim cannot reproduce SpecDecode-Bench's
 speedup-vs-batch curve within 15%, all accuracy claims are dropped, the repo is reframed as

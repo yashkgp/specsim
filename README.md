@@ -1,18 +1,19 @@
 # specsim
 
+[![ci](https://github.com/yashkgp/specsim/actions/workflows/ci.yml/badge.svg)](https://github.com/yashkgp/specsim/actions/workflows/ci.yml)
+[![python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)](pyproject.toml)
+[![license](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
+[![replicates vLLM](https://img.shields.io/badge/replicates%20vLLM-0.27.1-orange)](DECISIONS.md)
+
 **Tell specsim your model, your GPUs, your traffic and your SLO. It tells you the exact
 `vllm serve` flags to run — including whether speculative decoding helps, at what draft
 length, and above what concurrency to turn it down.**
 
-> ### Status: validated, not yet public
-> The accuracy claims below are live and CI-enforced — see
-> [`VALIDATION.md`](VALIDATION.md). What is *not* here: any number measured on our own
-> hardware. specsim was built without a GPU, and its `SELF_MEASURED` provenance tier is
-> empty by construction. Read
-> ["where specsim is wrong"](VALIDATION.md#where-specsim-is-wrong) before trusting a
-> recommendation.
+Every number it prints carries a 90% interval and two tags saying how it was derived and
+whose measurement backs it. On hardware it has no calibration for, it refuses instead of
+guessing.
 
-Real output, not a mock-up:
+Real output, not a mock-up — reproduce it with the command above the block:
 
 ```console
 $ specsim advise --model meta-llama/Llama-3.1-8B-Instruct --gpus 1 --device h100_sxm \
@@ -32,7 +33,7 @@ Top config (TPOT p90 = 4.0 ± 0.4 ms, $0.25/M tok, 100% SLO goodput)   [INTERPOL
   ⚠ this table is ignored when --data-parallel-size > 1 (vLLM falls back to the static
     num_speculative_tokens)
   ⚠ crossover: speculation still pays at every concurrency examined, but the best draft
-    length drops to 1 at B=256 — lower k rather than switching off
+    length drops to 1 at B=256 -- lower k rather than switching off
 
 Run this:
   vllm serve meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 1 \
@@ -41,12 +42,15 @@ Run this:
     --speculative-config '{"method":"eagle3","num_speculative_tokens":2,
                            "num_speculative_tokens_per_batch_size":[[1,15,4],[16,63,3],[64,64,2]]}'
 
-(144 candidates -> 144 survive pruning; searched in 0.92s)
+(144 candidates -> 0 rejected on memory, 0 on an analytic SLO bound, 144 survive (100.0%); searched in 0.91s)
 
 Diff vs your current flags:
+  +tensor-parallel-size 1
   max-num-seqs 512 -> 64
+  +max-num-batched-tokens 512
+  +gpu-memory-utilization 0.9
   +kv-cache-dtype fp8
-  +speculative-config ...
+  +speculative-config {"method":"eagle3",...}
 ```
 
 Note what that last warning does *not* say. specsim will not tell you to switch
@@ -70,50 +74,114 @@ the floor at low load.
 
 specsim computes that table. That is the product; the simulator underneath is machinery.
 
-## What specsim does *not* claim
+```console
+$ specsim curve --model meta-llama/Llama-3.1-8B-Instruct --device h100_sxm --trace gsm8k
+```
 
-Per-position acceptance decay and load-dependent optimal `k` are **not our findings** —
-they are established results, and specsim implements rather than discovers them:
+```
+meta-llama/Llama-3.1-8B-Instruct on h100_sxm tp=1, eagle3 acceptance measured on 'gsm8k', avg_kv_len=177
+  batch  best k            speedup  verify share
+      1       4      2.060 ± 0.277           64%
+      2       4      2.042 ± 0.273           64%
+      4       4      2.007 ± 0.264           65%
+      8       4      1.941 ± 0.249           66%
+     16       3      1.840 ± 0.230           71%
+     32       3      1.691 ± 0.199           74%
+     64       2      1.505 ± 0.167           80%
+    128       2      1.321 ± 0.137           84%
+    256       1      1.175 ± 0.119           89%
+    512       1      1.081 ± 0.117           91%
 
-- [**SpecDecode-Bench**](https://arxiv.org/abs/2601.11580) — *"Speculative Decoding:
-  Performance or Illusion?"* (Liu, Yu, Park, Stoica, Cheung). The first systematic study of
-  SD on production vLLM. Already reports that "acceptance length varies markedly across
-  output token positions, requests, and datasets" and that "verification by the target
-  model dominates the execution."
-- [**SDSL**](https://arxiv.org/pdf/2603.11053) — throughput-optimal SD hyperparameters,
-  analytically.
-- [**Nightjar**](https://arxiv.org/pdf/2512.22420),
-  [**DSDE**](https://arxiv.org/pdf/2509.01083) — dynamic SD, including disabling under load
-  and offloading the draft model to reclaim KV cache.
+num_speculative_tokens_per_batch_size:
+  [[1, 15, 4], [16, 63, 3], [64, 255, 2], [256, 256, 1]]
+```
 
-specsim's contribution is narrower and more boring: **closing the loop from those results
-to a flag you can paste**, with calibrated uncertainty on every number.
+`verify share` is the reason the curve decays: as the batch grows, target-model
+verification takes over the round and the draft tokens you are paying for stop being free.
 
-## Honest provenance: nothing here was measured by us
+## The $3.65 experiment
 
-specsim v0.1 was built without access to a GPU. It contains **no self-measured kernel
-timings at all.** Every cost estimate is tagged on two axes:
+specsim was built without a GPU. That is a fine way to write a cost model and a terrible
+way to know whether it is right, so the model was eventually pointed at real silicon.
+
+The interesting question was not "can we fit a curve" — of course you can fit a curve to
+your own measurements. It was: **does the roofline decomposition survive a device it was
+never calibrated on?** specsim's constants are H100, from published third-party numbers.
+Fit three parameters on 30 timing points from a *different* GPU, then predict nine
+operating points the fit never saw.
+
+| | |
+|---|---|
+| Held-out step-time error | **2.00% MAPE** (n=9, worst 5.67%), across a 25× range of batch and an 800× range of KV |
+| Held-out interval coverage | 9/9 inside the nominal 90% prediction interval |
+| vLLM's own available KV blocks | 12,085 observed vs **11,984 predicted — +0.84%** |
+
+That is the strongest single result here, and it is about specsim's *model* rather than
+its constants: a three-parameter linear model in `(1, kv_tokens, batched_tokens)` is
+apparently the right shape for a decode step.
+
+**The constants, meanwhile, do not transfer — and not uniformly:**
+
+| Efficiency factor | H100 (third-party) | L40S (self-measured) |
+|---|---|---|
+| `HBM_KV_READ_EFFICIENCY` | 0.996 | **0.764** |
+| `HBM_WEIGHT_READ_EFFICIENCY` | 0.815 | **0.920** |
+
+They move in *opposite directions*. No single "an L40S is x% of an H100" correction could
+ever be right, which is exactly why specsim refuses uncalibrated hardware rather than
+scaling a number it already has.
+
+**It is an L40S, not an H100.** No `p5.4xlarge` was obtainable in any of 19 availability
+zones across six regions over two days — every one returned `InsufficientInstanceCapacity`,
+spot placement scores were 1/10 everywhere, and Capacity Blocks were unavailable. So the
+device that got measured is not the device specsim's shipped constants describe, and
+nothing above validates those constants. Full write-up, including the two findings that
+arrived as arithmetic that could not be true rather than as error messages, in
+[`VALIDATION.md`](VALIDATION.md#self-measured-l40s-llama-31-8b-vllm-0271) and `DECISIONS.md`
+D-014 through D-019.
+
+## Honest provenance
+
+Every cost estimate is tagged on two axes, and nothing user-facing prints without both:
 
 | | |
 |---|---|
 | **Fidelity** | `MEASURED` · `INTERPOLATED` · `EXTRAPOLATED` · `ANALYTIC` — *how* it was derived |
 | **Provenance** | `SELF_MEASURED` · `THIRD_PARTY` · `VENDOR_SPEC` · `DERIVED` — *whose* measurement backs it |
 
-In v0.1 the `SELF_MEASURED` tier is **empty**. Fidelity alone would be misleading: an
-`INTERPOLATED` estimate fitted to someone else's published H100 numbers is a weaker claim
-than one fitted to our own profiling run, and specsim will not let those print identically.
-Every `THIRD_PARTY` number carries a citation key resolving to
-[`CITATIONS.md`](CITATIONS.md).
+Fidelity alone would mislead: an `INTERPOLATED` estimate fitted to someone else's published
+H100 numbers is a weaker claim than one fitted to our own profiling run, and specsim will
+not let those two print identically. Every `THIRD_PARTY` number carries a citation key
+resolving to [`CITATIONS.md`](CITATIONS.md).
 
-**Refusal is the default.** Only H100 SXM has a literature-backed operator table. Ask for
-any other device and specsim refuses rather than guessing:
+The `SELF_MEASURED` tier contains **exactly one device, and it is not the H100** whose
+operator model ships in `constants.py`. `specsim info` will tell you so, unprompted:
+
+```
+Self-measured profile DBs (Provenance.SELF_MEASURED):
+  l40s-llama31-8b-20260826.sqlite
+    NVIDIA L40S / meta-llama/Llama-3.1-8B-Instruct / vLLM 0.27.1 / clocks locked
+    65 step samples, measured 2026-08-26
+
+The h100_sxm operator model is NOT self-measured: it is fitted to
+published third-party numbers. No H100 was obtainable (DECISIONS.md D-014).
+```
+
+The raw sweep ships inside the package, so you can open the evidence rather than take the
+claim: `sqlite3 $(python -c "import specsim.profile.db as d; print(d.bundled_profile_dbs()[0])")`.
+
+**Refusal is the default.** Only H100 SXM has a calibrated operator model. Ask for any
+other device and specsim declines rather than guessing:
 
 ```console
 $ specsim advise --device a100_80g_sxm ...
-REFUSED: no profile DB for 'a100_80g_sxm'. specsim will not extrapolate kernel times
-         across hardware. Re-run with --allow-analytic to get a roofline bound instead,
-         stamped LOW CONFIDENCE on every line.
+REFUSED: no calibrated operator model for 'a100_80g_sxm'. specsim will not extrapolate
+         kernel times across hardware -- only 'h100_sxm' has efficiency factors calibrated
+         against published measurement. Re-run with --allow-analytic to get a datasheet
+         roofline bound instead, stamped LOW CONFIDENCE on every line.
 ```
+
+That refusal is a tested behaviour, not a docstring — see `tests/integration/test_refusal.py`.
 
 ## What's actually been checked
 
@@ -121,19 +189,20 @@ Full detail and caveats in [`VALIDATION.md`](VALIDATION.md); the short version:
 
 | Check | Result |
 |---|---|
-| Accepted length vs ~900K measured verification rounds (4 workloads × 2 proposers) | **exact** — the model is algebraically the same quantity, tolerance 1e-9 |
+| Accepted length vs ~900K measured verification rounds (4 workloads × 2 proposers) | **exact** — algebraically the same quantity, tolerance 1e-9 |
 | EAGLE speedup, Llama-3.1-8B, B=128, gsm8k (published 1.21x) | **1.260 ± 0.132** → +4.1%, published value inside our interval |
 | EAGLE speedup, Llama-3-70B, B=1, tp=4 (published up to 1.96x) | **2.039 ± 0.308** → +4.0%, inside interval |
+| Step-time, held out, self-measured L40S | **2.00% MAPE**, 9/9 coverage |
+| Available KV blocks vs vLLM's own startup number | **+0.84%** on real hardware |
 | KV-cache formulas vs vLLM v0.27.1 source, incl. MLA and fp8 scales | **match** |
 | Architecture parsing vs published parameter counts (5 models) | **within 0.1%** |
 | Published qualitative findings encoded as CI-enforced properties | **4/4 hold** |
 
-Explicitly **not** claimed: top-1 ranking within 5% of measured best, Spearman ρ on config
-ranking, step-time MAPE, crossover-QPS error, or CI-calibration coverage. Each needs
-measurements on our own hardware that do not exist, so each is listed as not-claimed
-rather than quietly dropped.
+Explicitly **not** claimed: top-1 config ranking within 5% of measured best, Spearman ρ on
+config ranking, or end-to-end serving-latency error. Each needs a measured *best config* we
+do not have, so each is listed as not-claimed rather than quietly dropped.
 
-### One finding worth the repo existing
+## A finding worth the repo existing
 
 The V1 design assumed that modelling acceptance as a single scalar `α` "systematically
 **over**estimates" expected tokens. Measured across all eight (workload, proposer) pairs
@@ -153,15 +222,34 @@ The practical cost of believing the original assumption: you turn n-gram **off w
 should be on**, and you are most wrong on code editing, where measured accepted length is
 **9.65 tokens per round**.
 
+## What specsim does *not* claim
+
+Per-position acceptance decay and load-dependent optimal `k` are **not our findings** —
+they are established results, and specsim implements rather than discovers them:
+
+- [**SpecDecode-Bench**](https://arxiv.org/abs/2601.11580) — *"Speculative Decoding:
+  Performance or Illusion?"* (Liu, Yu, Park, Stoica, Cheung). The first systematic study of
+  SD on production vLLM. Already reports that "acceptance length varies markedly across
+  output token positions, requests, and datasets" and that "verification by the target
+  model dominates the execution."
+- [**SDSL**](https://arxiv.org/pdf/2603.11053) — throughput-optimal SD hyperparameters,
+  analytically.
+- [**Nightjar**](https://arxiv.org/pdf/2512.22420),
+  [**DSDE**](https://arxiv.org/pdf/2509.01083) — dynamic SD, including disabling under load
+  and offloading the draft model to reclaim KV cache.
+
+specsim's contribution is narrower and more boring: **closing the loop from those results
+to a flag you can paste**, with calibrated uncertainty on every number.
+
 ## Comparison
 
 | | specsim | [Vidur](https://arxiv.org/abs/2405.05465) (MLSys'24) | [AIConfigurator](https://arxiv.org/pdf/2601.06288) (NVIDIA) | [SpecDecode-Bench](https://arxiv.org/abs/2601.11580) |
 |---|---|---|---|---|
-| Accuracy | +4.1% on published speedup anchors ([details](VALIDATION.md)) | <9% latency error | 6–12% MAPE on TPOT | measured, not predicted |
+| Accuracy | +4.1% on published anchors; 2.0% held-out step time ([details](VALIDATION.md)) | <9% latency error | 6–12% MAPE on TPOT | measured, not predicted |
 | Spec decode | first-class, per-position α | not a focus | supported | the entire subject |
 | Emits runnable flags | ✅ incl. dynamic-SD table | config, not command | ✅ | ❌ |
 | Calibrated intervals | ✅ every number | point estimates | point estimates | measured spread |
-| Self-measured data | ❌ **none** | ✅ | ✅ vendor tables | ✅ |
+| Self-measured data | 1 device (L40S); H100 is third-party | ✅ | ✅ vendor tables | ✅ |
 
 **Where they beat specsim** — this matters more than where we win:
 
@@ -194,24 +282,46 @@ Deliberately out of scope for V1, and not accidental gaps:
 
 ```bash
 pip install specsim-vllm     # imports as `specsim`; the name `specsim` was taken on PyPI
+specsim info                 # what it knows, and how much of it was measured
 ```
+
+No CUDA, no GPU, no HF token needed — the whole tool and its test suite run on a laptop.
+
+## Reproduce the validation
+
+The validation suite asserts against third-party traces that are fetched at run time and
+[never vendored](DECISIONS.md) (D-004: that repository carries no license), so it lives in
+the repo rather than the wheel:
+
+```bash
+git clone https://github.com/yashkgp/specsim && cd specsim
+uv pip install -e ".[dev]"
+uv run pytest tests/validation -v
+```
+
+CI runs it on every push, and a failure there is an accuracy regression, not a flake.
 
 ## Contributing a profile DB
 
-If you *do* have a GPU, the highest-value contribution is a profile DB for hardware we
-have no data for:
+If you *do* have a GPU, the highest-value contribution is a profile DB for hardware with no
+data — an actual H100 above all. `scripts/aws/` contains the harness that produced the L40S
+sweep: it launches an instance with no inbound access, runs the sweep against a budget
+guard, uploads to S3 and self-terminates, and `teardown.sh` deletes every resource it
+recorded creating. **Read it before running it — it creates billable resources.**
 
 ```bash
-specsim profile --device h200_sxm --model meta-llama/Llama-3.1-8B-Instruct --out h200.db
-specsim validate --db h200.db          # completeness + metadata check
-gh pr create --title "profile: h200_sxm"
+python -m specsim.profile --device h200_sxm --model meta-llama/Llama-3.1-8B-Instruct \
+                          --db h200.db --budget-usd 5 --hourly-usd 3.5
+python -m specsim.profile --fake ...     # dry-run the whole pipeline with no GPU
 ```
 
-CI checks `meta` completeness on every contributed DB.
+## Design record
+
+[`DECISIONS.md`](DECISIONS.md) records every non-obvious choice and every place the original
+V1 spec turned out to be wrong, with the evidence that changed it — including the four
+defects the GPU run exposed and the three launches that failed before it.
 
 ## License
 
-Apache-2.0. See [CITATIONS.md](CITATIONS.md) for the provenance of every third-party
-number, and note that we deliberately **do not vendor** SpecDecode-Bench's acceptance
-traces — that repository carries no license, so `specsim validate` fetches them at run
-time instead. See [DECISIONS.md](DECISIONS.md) D-004.
+Apache-2.0. See [`CITATIONS.md`](CITATIONS.md) for the provenance of every third-party
+number.

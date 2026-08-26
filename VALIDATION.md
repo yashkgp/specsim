@@ -8,7 +8,7 @@ literature-calibrated constants came from.
 
 Everything about the **H100** below is still a comparison against third-party published
 measurement. The **L40S** rows are `Provenance.SELF_MEASURED`, from
-`validate/self_measured/l40s-llama31-8b-20260826.sqlite`. The two are reported separately
+`src/specsim/validate/self_measured/l40s-llama31-8b-20260826.sqlite`. The two are reported separately
 throughout, because a single "self-measured" banner over both is exactly the claim the
 provenance axis exists to prevent.
 
@@ -285,7 +285,8 @@ Concretely, worst first.
 
 One device, one model, one engine version, 2026-08-26. `g6e.2xlarge` in us-east-2, driver
 595.91.07, clocks locked at 2520 MHz, `TRITON_ATTN`, bf16 weights and bf16 KV, prefix
-caching off. 30 fit points, 9 held out. Raw DB in `validate/self_measured/`.
+caching off. 30 fit points, 9 held out. Raw DB in `src/specsim/validate/self_measured/`, which ships inside the installed
+package -- `specsim info` lists it, and evidence nobody can open is not evidence.
 
 ### Does the roofline decomposition hold on a device it was never calibrated on?
 
@@ -359,7 +360,7 @@ before this run.
 | Spec decode | first-class, per-position α | not a focus | supported | the entire subject |
 | Emits runnable flags | ✅ incl. dynamic-SD table | config, not command | ✅ | ❌ |
 | Calibrated intervals | ✅ every number | point estimates | point estimates | measured spread |
-| Self-measured data | ❌ **none** | ✅ | ✅ vendor tables | ✅ |
+| Self-measured data | 1 device (L40S); H100 is third-party | ✅ | ✅ vendor tables | ✅ |
 
 **Where they are better.** Vidur is peer-reviewed, operates at far greater scale, uses
 trained random-forest operator models rather than our interpolation, and has a mature

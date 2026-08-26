@@ -1,6 +1,6 @@
 """The ProfileDB: where self-measured numbers live.
 
-specsim ships exactly one of these -- an L40S sweep, in ``validate/self_measured/``,
+specsim ships exactly one of these -- an L40S sweep, in ``specsim/validate/self_measured/``,
 reachable from code via :func:`bundled_profile_dbs`. It is the whole of specsim's
 :class:`specsim.types.Provenance.SELF_MEASURED` tier. Every coefficient in
 :mod:`specsim.constants` still traces to a datasheet or someone else's published fit,

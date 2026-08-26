@@ -382,3 +382,40 @@ Worth noting how 3 and 4 surfaced. Neither was an error message. Both came from 
 arithmetic disagreement — an implied throughput above the speed of the hardware — being
 treated as a fact to explain rather than a number to report. The same instinct produced
 D-017 and D-018 from a factor-of-two gap in a log line.
+
+---
+
+## D-020 — going public meant rewriting history, not just editing files
+
+Every decision above was made for a private repo. Making it public is a different threat
+model, and three things that were harmless became not harmless.
+
+**A code comment quoted an employer's internal IAM role name.** The comment made a good
+point — a role name is a naming convention, not a permission boundary, and only a DryRun
+settles which regions you can actually launch in — but it made that point by naming a
+production role in someone else's AWS organisation. The reasoning is worth keeping and the
+identifier is not, so the sentence was rewritten to say the same thing generically.
+
+Deleting it from the working tree would have been theatre: the string sat in 14 commits,
+11 of them already pushed. `git filter-branch` over all refs, then `refs/original` dropped,
+reflogs expired and `gc --prune=now`, so the old objects are unreachable and will not
+transfer on push. Two agent-harness state files (`.omc/state/...`) that had been committed
+by accident were removed in the same pass. Verified after the fact by grepping every
+reachable object, not by grepping the working tree — the working tree was never the
+problem.
+
+**Both AWS scripts defaulted `AWS_PROFILE_NAME` to `prod`.** In a private repo that is a
+convenience. In a public one it is a script that creates GPU instances, or deletes
+resources, against whatever account the string "prod" happens to resolve to on a stranger's
+machine. `launch.sh` now refuses without an explicit profile; `teardown.sh` treats a
+manifest with no recorded `PROFILE` as an error rather than falling back.
+
+**The cost.** Rewriting history invalidates every commit SHA, including the one recorded in
+the ProfileDB's `notes` column as the source of the sweep (`src=32957ea`, now `b53a3f9`).
+That row was deliberately left as it was: a measurement artifact records what was true when
+the measurement was taken, and editing it to agree with a rewritten history would make it
+disagree with the run. The mapping is written down in the DB's own README instead.
+
+The general shape, worth remembering for the next repo: a private repo accumulates
+identifiers because nothing punishes it, and the audit that catches them has to run against
+history rather than against `HEAD`.

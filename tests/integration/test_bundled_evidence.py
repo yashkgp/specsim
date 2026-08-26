@@ -2,7 +2,7 @@
 
 Two failure modes, both silent, both of which make specsim dishonest rather than broken:
 
-**A packaging change drops the data file.** `validate/self_measured/*.sqlite` is not
+**A packaging change drops the data file.** `specsim/validate/self_measured/*.sqlite` is not
 importable Python, so nothing fails at import time if the wheel stops carrying it. The
 README and VALIDATION.md keep pointing at a measurement the installed package no longer
 contains, and the only symptom is that `specsim info` lists nothing.

@@ -9,12 +9,18 @@ from pathlib import Path
 import click
 
 from specsim import REPLICATES_VLLM, __version__
+from specsim.cost.analytic import CALIBRATED_DEVICE
 from specsim.hw.device import UnknownDeviceError, available_devices, load_device
-from specsim.model.spec import bundled_models, load_model
-from specsim.report.advise import RefusedError, advice_to_dict, advise
+from specsim.model.spec import (
+    UnknownModelError,
+    UnsupportedArchitectureError,
+    bundled_models,
+    load_model,
+)
+from specsim.report.advise import RefusedError, advice_to_dict, advise, check_calibration
 from specsim.spec_decode.acceptance import AcceptanceProfile
 from specsim.spec_decode.step_model import optimal_k_curve
-from specsim.types import SLO
+from specsim.types import SLO, DeviceSpec, ModelSpec
 from specsim.validate.fetch import (
     TRACE_DATASETS,
     FetchUnavailableError,
@@ -32,9 +38,26 @@ def main() -> None:
     """Configuration recommender for vLLM deployments.
 
     specsim computes the num_speculative_tokens_per_batch_size table for your model,
-    GPUs, traffic and SLO -- a vLLM field that exists and has no documented methodology
-    for choosing its values.
+    GPUs, traffic and latency targets. Use replay to check the bundled experiment offline.
     """
+
+
+def _checked_device(name: str, allow_analytic: bool) -> DeviceSpec:
+    try:
+        device = load_device(name)
+        check_calibration(device, allow_analytic)
+    except UnknownDeviceError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except RefusedError as exc:
+        raise click.UsageError(str(exc)) from exc
+    return device
+
+
+def _checked_model(name: str) -> ModelSpec:
+    try:
+        return load_model(name)
+    except (UnknownModelError, UnsupportedArchitectureError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _load_profile(
@@ -74,13 +97,13 @@ def _load_profile(
     "--proposers",
     default="off,eagle3",
     show_default=True,
-    help="Comma-separated proposers to consider.",
+    help="One speculative proposer (eagle3 or ngram), optionally with off.",
 )
 @click.option("--prefix-cache-hit-rate", default=0.0, show_default=True)
 @click.option(
     "--allow-analytic",
     is_flag=True,
-    help="Permit datasheet-roofline answers on uncalibrated hardware. Stamps every line "
+    help="Permit datasheet-roofline answers on uncalibrated hardware. Stamps results "
     "LOW CONFIDENCE.",
 )
 @click.option(
@@ -106,17 +129,21 @@ def advise_cmd(
     current_flags: str,
     as_json: bool,
 ) -> None:
-    """Recommend a config and print a runnable vllm serve command."""
-    try:
-        dev = load_device(device)
-    except UnknownDeviceError as exc:
-        raise click.ClickException(str(exc)) from exc
-
-    spec = load_model(model)
+    """Recommend a config and print suggested vllm serve flags."""
+    dev = _checked_device(device, allow_analytic)
+    spec = _checked_model(model)
     proposer_list = tuple(p.strip() for p in proposers.split(",") if p.strip())
     spec_proposers = [p for p in proposer_list if p != "off"]
+    if not proposer_list or len(spec_proposers) > 1:
+        raise click.UsageError(
+            "Use --proposers off or one speculative proposer, optionally with off. "
+            "Run eagle3 and ngram separately so each uses its own acceptance measurements."
+        )
     profile = _load_profile(trace, spec_proposers[0], spec.hf_id) if spec_proposers else None
-    shapes = load_workload(trace)
+    try:
+        shapes = load_workload(trace)
+    except (FetchUnavailableError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
     try:
         advice = advise(
@@ -166,15 +193,17 @@ def advise_cmd(
 @click.option("--proposer", default="eagle3", show_default=True)
 @click.option("--tp", default=1, show_default=True)
 @click.option("--kv-len", default=0, help="Average KV length; 0 derives it from the trace.")
+@click.option("--allow-analytic", is_flag=True, help="Allow uncalibrated roofline bounds.")
 def curve_cmd(
-    model: str, device: str, trace: str, proposer: str, tp: int, kv_len: int
+    model: str, device: str, trace: str, proposer: str, tp: int, kv_len: int,
+    allow_analytic: bool,
 ) -> None:
     """Print the optimal-k-versus-concurrency curve and the table it produces."""
     from specsim.report.emit import dynamic_sd_table
     from specsim.types import DeployConfig
 
-    spec = load_model(model)
-    dev = load_device(device)
+    dev = _checked_device(device, allow_analytic)
+    spec = _checked_model(model)
     profile = _load_profile(trace, proposer, spec.hf_id)
     if profile is None:
         raise click.ClickException("curve requires a speculative proposer")
@@ -194,6 +223,8 @@ def curve_cmd(
         spec, dev, cfg, profile, avg_kv_len=kv_len, k_max=min(8, profile.max_k)
     )
 
+    if dev.name != CALIBRATED_DEVICE:
+        click.echo("LOW CONFIDENCE: uncalibrated device, using datasheet roofline bounds.")
     click.echo(
         f"{spec.hf_id} on {dev.name} tp={tp}, {proposer} acceptance measured on "
         f"'{trace}', avg_kv_len={kv_len}"
@@ -210,10 +241,37 @@ def curve_cmd(
     click.echo("  " + json.dumps([list(t) for t in table]))
 
 
+@main.command("replay")
+def replay_cmd() -> None:
+    """Refit the bundled decode timings and score the original holdout offline."""
+    from specsim.profile.db import ProfileDB, bundled_profile_dbs
+    from specsim.profile.fit import evaluate_holdout, fit_linear_step_model, screen_decode_fit
+
+    paths = bundled_profile_dbs()
+    if not paths:
+        raise click.ClickException("no bundled profile databases found")
+    for path in paths:
+        with ProfileDB.open(path) as db:
+            for run in db.runs():
+                click.echo(f"{run.device} / {run.model_hf_id} / vLLM {run.vllm_version}")
+                train = db.step_samples(run.run_id, kind="decode", holdout=False)
+                holdout = db.step_samples(run.run_id, kind="decode", holdout=True)
+                screened, reasons = screen_decode_fit(
+                    train, load_model(run.model_hf_id), load_device(run.device)
+                )
+                for reason in reasons:
+                    click.echo(f"Excluded only from screened fit: {reason}")
+                for label, rows in (("Original", train), ("Screened", screened)):
+                    fit = fit_linear_step_model(
+                        rows, device_name=run.device, clocks_locked=run.clocks_locked
+                    )
+                    click.echo(f"{label} fit ({fit.n_samples} points)")
+                    click.echo(evaluate_holdout(fit, holdout).summary())
+
+
 @main.command("info")
 def info_cmd() -> None:
     """What specsim knows, and how much of it is measured."""
-    from specsim.cost.analytic import CALIBRATED_DEVICE
     from specsim.profile.db import ProfileDB, bundled_profile_dbs
 
     click.echo(f"specsim {__version__}  (replicates vLLM {REPLICATES_VLLM})")
@@ -260,7 +318,10 @@ def info_cmd() -> None:
 
 
 @main.command("validate")
-@click.option("--golden", default=None, help="Golden-set directory (defaults to bundled).")
+@click.option(
+    "--golden", type=click.Path(exists=True, file_okay=False, resolve_path=True),
+    help="Directory with acceptance.yaml and speedup.yaml (defaults to bundled).",
+)
 def validate_cmd(golden: str | None) -> None:
     """Check specsim against published third-party measurements."""
     import subprocess
@@ -277,11 +338,11 @@ def validate_cmd(golden: str | None) -> None:
             "against third-party data fetched at run time, so it lives in the "
             "repository. Reproduce it with:\n"
             "  git clone https://github.com/yashkgp/specsim && cd specsim\n"
-            "  uv pip install -e '.[dev]' && uv run pytest tests/validation -v"
+            "  uv run --extra dev pytest tests/validation -v"
         )
     args = [sys.executable, "-m", "pytest", str(suite), "-v"]
     if golden:
-        click.echo(f"(golden override {golden!r} is not yet wired; using bundled set)")
+        args.extend(["--golden", golden])
     raise SystemExit(subprocess.call(args, cwd=root))
 
 

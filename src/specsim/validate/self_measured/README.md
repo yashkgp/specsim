@@ -1,7 +1,7 @@
 # Self-measured ProfileDB
 
 `l40s-llama31-8b-20260826.sqlite` — the whole of specsim's `Provenance.SELF_MEASURED`
-tier. It ships inside the installed package, so `pip install specsim-vllm` and a git
+tier. It ships inside the installed package, so a wheel installation and a git
 checkout agree about what has been measured; `specsim info` lists it, and
 `specsim.profile.db.bundled_profile_dbs()` returns its path.
 
@@ -11,7 +11,7 @@ checkout agree about what has been measured; `specsim info` lists it, and
 | model | Llama-3.1-8B-Instruct, weights from the ungated NousResearch mirror |
 | engine | vLLM 0.27.1, `TRITON_ATTN`, bf16 weights, bf16 KV, no prefix caching |
 | clocks | locked at 2520 MHz (D-013 — unlocked clocks invalidate the intervals) |
-| points | 30 fit, 9 holdout, 15 prefill, 11 verify |
+| points | 30 fit, 9 holdout, 15 prefill, 11 mislabelled verify rows excluded from both fits |
 | cost | about $0.60 of metered time; $3.65 including the seven launches that failed |
 
 Open it directly — a provenance claim you cannot inspect is a badge, not a fact:

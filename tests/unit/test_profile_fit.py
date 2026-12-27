@@ -331,3 +331,21 @@ def test_backing_out_an_impossible_efficiency_is_refused():
         derived_c_compute=fit.model.c_compute.mean * 0.7,
     )
     assert [round(c.measured, 2) for c in out] == [0.9, 0.8, 0.7]
+
+
+def test_weight_read_screen_only_excludes_dense_single_gpu_training_data():
+    from dataclasses import replace
+
+    from specsim.hw.device import load_device
+    from specsim.model.spec import load_model
+    from specsim.profile.fit import screen_decode_fit
+
+    device = load_device("l40s")
+    model = load_model("meta-llama/Llama-3.1-8B-Instruct")
+    low = _samples()[0]
+    protected = [replace(low, holdout=True), replace(low, tp_size=2), replace(low, kind="prefill")]
+    kept, reasons = screen_decode_fit([low, *protected], model, device)
+    assert kept == protected
+    assert len(reasons) == 1
+    moe = load_model("mistralai/Mixtral-8x7B-Instruct-v0.1")
+    assert screen_decode_fit([low], moe, device) == ([low], [])

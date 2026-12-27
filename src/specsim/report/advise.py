@@ -105,7 +105,7 @@ class Advice:
                 lines.append(f"  ⚠ {warning}")
 
         lines.append("")
-        lines.append("Run this:")
+        lines.append("Suggested vLLM flags (verify model compatibility before serving):")
         for line in serve_command(self.model.hf_id, cfg, self.table).splitlines():
             lines.append(f"  {line}")
 
@@ -133,6 +133,18 @@ class Advice:
         return "\n".join(lines)
 
 
+def check_calibration(device: DeviceSpec, allow_analytic: bool) -> None:
+    """Apply the same refusal to recommendations and standalone curves."""
+    if device.name != CALIBRATED_DEVICE and not allow_analytic:
+        raise RefusedError(
+            f"REFUSED: no calibrated operator model for {device.name!r}. specsim will not "
+            f"extrapolate kernel times across hardware -- only {CALIBRATED_DEVICE!r} has "
+            "efficiency factors calibrated against published measurement. Re-run with "
+            "--allow-analytic to get a datasheet roofline bound stamped LOW "
+            "CONFIDENCE."
+        )
+
+
 def advise(
     model: ModelSpec,
     device: DeviceSpec,
@@ -153,14 +165,7 @@ def advise(
     """Search the config space and return the best configs, with a runnable command."""
     started = time.perf_counter()
 
-    if device.name != CALIBRATED_DEVICE and not allow_analytic:
-        raise RefusedError(
-            f"REFUSED: no calibrated operator model for {device.name!r}. specsim will not "
-            f"extrapolate kernel times across hardware -- only {CALIBRATED_DEVICE!r} has "
-            "efficiency factors calibrated against published measurement. Re-run with "
-            "--allow-analytic to get a datasheet roofline bound instead, stamped LOW "
-            "CONFIDENCE on every line."
-        )
+    check_calibration(device, allow_analytic)
 
     if any(p != "off" for p in proposers) and profile is None:
         raise RefusedError(

@@ -19,8 +19,8 @@ control and break on the next vLLM release. Instead :class:`VllmBackend` uses on
 
 Identical prompts arriving together means vLLM schedules them as one batch of exactly N,
 so the composition is controlled without asking the scheduler anything. The subtraction
-cancels prefill, model load and sampler warm-up. Only the public API is touched, so this
-survives vLLM point releases -- which matters because
+cancels prefill. Warm up the sampler separately before timing. Using the public API helps this
+survive vLLM point releases -- which matters because
 :data:`specsim.constants.PER_STEP_OVERHEAD_S` is a per-version engine property.
 
 Prefix caching must be OFF for this to hold: identical prompts would otherwise share
@@ -61,6 +61,11 @@ class StepTiming:
 @runtime_checkable
 class Backend(Protocol):
     """What the collector needs from an inference engine."""
+
+    max_num_seqs: int
+    max_num_batched_tokens: int
+    gpu_memory_utilization: float
+    tp_size: int
 
     @property
     def vllm_version(self) -> str: ...
@@ -140,6 +145,10 @@ class FakeBackend:
     drift_step_rel: float = 0.004
     """Per-point random-walk step for :attr:`correlated_noise`, as a fraction of the
     step time. About 0.4% per point, wandering a few percent over a full grid."""
+    max_num_seqs: int = 256
+    max_num_batched_tokens: int = 8192
+    gpu_memory_utilization: float = 0.90
+    tp_size: int = 1
     reported_gpu_blocks: int = 27_000
     version: str = "fake-0.27.1"
     seed: int = 0
@@ -266,7 +275,11 @@ class VllmBackend:
             seed=seed,
         )
         self._token_id = 1000  # arbitrary in-vocabulary id; content is irrelevant to timing
-        self._max_num_seqs = max_num_seqs
+        self.max_num_seqs = max_num_seqs
+        self.max_num_batched_tokens = max_num_batched_tokens
+        self.gpu_memory_utilization = gpu_memory_utilization
+        self.tp_size = tp_size
+        self._warmed_up = False
         # Keep specsim's own spelling, not vLLM's: this is what lands in the DB, and the
         # DB should speak one vocabulary. "auto" resolves to the model dtype, bf16 here.
         self._kv_dtype = "bf16" if kv_dtype == "auto" else kv_dtype
@@ -343,9 +356,9 @@ class VllmBackend:
         catch, which is why this has to be checked up front. ``collect`` filters these
         out already; this is the backstop that makes a filtering mistake loud.
         """
-        if batch > self._max_num_seqs:
+        if batch > self.max_num_seqs:
             raise RuntimeError(
-                f"batch {batch} exceeds max_num_seqs {self._max_num_seqs}: vLLM would run "
+                f"batch {batch} exceeds max_num_seqs {self.max_num_seqs}: vLLM would run "
                 "this in waves and the result would describe a smaller batch."
             )
         capacity = self.kv_capacity_tokens
@@ -359,6 +372,10 @@ class VllmBackend:
         if gen_tokens < 2:
             raise ValueError("gen_tokens must be at least 2 for the difference to isolate decode")
         self._require_single_wave(batch=batch, kv_tokens=batch * (prompt_len + gen_tokens))
+        # First-call setup in t1 would bias the difference downward.
+        if not self._warmed_up:
+            self._generate_seconds(batch=1, prompt_len=128, max_tokens=2)
+            self._warmed_up = True
         t1 = self._generate_seconds(batch=batch, prompt_len=prompt_len, max_tokens=1)
         tt = self._generate_seconds(batch=batch, prompt_len=prompt_len, max_tokens=gen_tokens)
         per_step = (tt - t1) / (gen_tokens - 1)

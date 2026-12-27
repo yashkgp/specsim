@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Literal
 
 from specsim.spec_decode.acceptance import AcceptanceProfile, CIMethod
+from specsim.types import DeployConfig
 
 SCHEMA_VERSION = 1
 """Must match ``[tool.specsim] profiledb_schema_version`` in pyproject.toml."""
@@ -240,6 +241,15 @@ class ProfileDB:
             ),
         )
         self._conn.commit()
+
+    def has_kv_blocks(self, run_id: int, cfg: DeployConfig) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM kv_block_samples WHERE run_id=? AND tp_size=? AND kv_dtype=? "
+            "AND max_num_seqs=? AND max_num_batched_tokens=? AND gpu_memory_utilization=?",
+            (run_id, cfg.tp_size, cfg.kv_dtype, cfg.max_num_seqs, cfg.max_num_batched_tokens,
+             cfg.gpu_memory_utilization),
+        ).fetchone()
+        return row is not None
 
     def add_kv_blocks(
         self,

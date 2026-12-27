@@ -302,6 +302,33 @@ One device, one model, one engine version, 2026-08-26. `g6e.2xlarge` in us-east-
 caching off. 30 fit points, 9 held out. Raw DB in `src/specsim/validate/self_measured/`, which ships inside the installed
 package -- `specsim info` lists it, and evidence nobody can open is not evidence.
 
+### Reproduce the fit
+
+Run `specsim replay` from the installed package. The original result below
+uses all 30 training measurements. A second fit excludes the training point at
+batch 1, KV 160, where the recorded step took 16.669 ms. The screen assumes
+one pass over the dense bf16 weights at peak memory bandwidth. It allows for
+an input embedding lookup and up to one L2 cache of resident weights.
+
+```text
+estimated minimum = (parameter bytes − 2 × vocabulary × hidden size − L2 bytes)
+                    / peak memory bandwidth
+                  = 17.256 ms on this L40S
+```
+
+The second fit uses 29 points and scores **1.61% MAPE** (worst 4.88%) on the
+same nine holdouts. Three individual errors increase. This retrospective
+comparison needs replication on a fresh sweep. The screen never removes
+holdouts or modifies the database. Future real single-GPU runs warm up once
+before measuring and report excluded training points. We skip the screen for
+synthetic sweeps and mixture-of-experts models.
+
+The original database also has 11 rows marked `verify` from ordinary decode
+calls. Neither fit uses them. Its six KV-block rows repeat one observation
+from the live configuration `256 / 8192 / 0.90`. Only the 8192-token,
+0.90-utilization comparison below applies. The prediction is independent of
+sequence count here. New runs record the live configuration once.
+
 ### Does the roofline decomposition hold on a device it was never calibrated on?
 
 | Check | Result | Target |
@@ -311,11 +338,10 @@ package -- `specsim info` lists it, and evidence nobody can open is not evidence
 | In-sample MAPE / R² | 3.38% / 0.9645 | — |
 | vLLM available KV blocks | **12,085 observed vs 11,984 predicted, +0.84%** | ≤ 2% |
 
-The shape is right. A three-parameter linear model in `(1, kv_tokens, batched_tokens)`,
-fitted on 30 points, predicts nine unseen operating points to 2% — across a 25x range of
-batch and an 800x range of KV. That is the strongest evidence in this document that the
-decomposition is physical rather than merely flexible, and it is the one row here that is
-about specsim's *model* rather than its constants.
+The three-parameter linear model in `(1, kv_tokens, batched_tokens)` was
+fitted on 30 points. Held-out batch sizes range from 3 to 192 and KV token
+counts from 864 to 55,296. Nine points are insufficient to calibrate interval
+coverage.
 
 The KV-block row is the memory model checked against vLLM's own startup number, on
 hardware it has never seen, with the activation term that carries a deliberate ±30%

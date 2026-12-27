@@ -18,16 +18,20 @@ from specsim.validate.traces import TraceStats, load_trace_stats
 GOLDEN_DIR = Path(__file__).parents[2] / "src" / "specsim" / "validate" / "golden"
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--golden", type=Path, default=GOLDEN_DIR)
+
+
 @pytest.fixture(scope="session")
-def golden() -> dict[str, Any]:
-    with (GOLDEN_DIR / "acceptance.yaml").open() as fh:
+def golden(pytestconfig: pytest.Config) -> dict[str, Any]:
+    with (pytestconfig.getoption("--golden") / "acceptance.yaml").open() as fh:
         data: dict[str, Any] = yaml.safe_load(fh)
     return data
 
 
 @pytest.fixture(scope="session")
-def golden_speedup() -> dict[str, Any]:
-    with (GOLDEN_DIR / "speedup.yaml").open() as fh:
+def golden_speedup(pytestconfig: pytest.Config) -> dict[str, Any]:
+    with (pytestconfig.getoption("--golden") / "speedup.yaml").open() as fh:
         data: dict[str, Any] = yaml.safe_load(fh)
     return data
 

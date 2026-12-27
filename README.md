@@ -5,15 +5,46 @@
 [![license](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![replicates vLLM](https://img.shields.io/badge/replicates%20vLLM-0.27.1-orange)](DECISIONS.md)
 
-**Tell specsim your model, your GPUs, your traffic and your SLO. It tells you the exact
-`vllm serve` flags to run — including whether speculative decoding helps, at what draft
-length, and above what concurrency to turn it down.**
+**Choose a speculative decoding schedule for vLLM before renting a GPU.**
+Given your model, hardware, traffic and latency targets, specsim estimates how
+many tokens to draft at each batch size and prints proposed `vllm serve` flags.
 
-Every number it prints carries a 90% interval and two tags saying how it was derived and
-whose measurement backs it. On hardware it has no calibration for, it refuses instead of
-guessing.
+H100 SXM estimates use published measurements. The bundled **L40S**
+experiment checks a separate decode step model. Both are useful for planning.
+Benchmark the proposed flags with your weights and workload before deployment.
 
-Real output, pasted from the binary — run the command yourself and diff it:
+## Reproduce the experiment offline
+
+Use Python 3.11 or 3.12. From a checkout, install the project in a virtual
+environment. The replay itself needs no network, CUDA, model weights or token.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+specsim replay
+```
+
+| Fit on Llama 3.1 8B, L40S | Training points | Held-out points | Mean absolute percentage error |
+|---|---:|---:|---:|
+| Original | 30 | 9 | **2.00%** |
+| Screened for a low timing | 29 | 9 | **1.61%** |
+
+![Signed decode step error for both fits. The largest miss occurs at batch 48 and 13,824 KV tokens.](docs/l40s-holdout.png)
+
+The screened fit removes a single 16.669 ms training measurement below the
+estimated time to read the weights. Error falls on six of nine held-out cases
+and rises on three. This is a sensitivity check on one experiment. It says
+nothing about end-to-end latency or which serving configuration wins.
+[Review the assumptions and original data](VALIDATION.md#self-measured-l40s-llama-31-8b-vllm-0271).
+
+## Plan a serving configuration
+
+Run `specsim info` to list models and devices. The example below fetches
+a public SpecDecode-Bench trace on first use and caches it in
+`~/.specsim/cache`. The timings and cost in the output are estimates.
+Flag names are checked against a snapshot of vLLM 0.27.1. The simulator does
+not start a server or select a compatible draft checkpoint for you.
 
 ```console
 $ specsim advise --model meta-llama/Llama-3.1-8B-Instruct --gpus 1 --device h100_sxm \
@@ -33,7 +64,7 @@ Top config (TPOT p90 = 4.0 ± 0.4 ms, $0.25/M tok, 100% SLO goodput)   [INTERPOL
   ⚠ this table is ignored when --data-parallel-size > 1 (vLLM falls back to the static num_speculative_tokens)
   ⚠ crossover: speculation still pays at every concurrency examined, but the best draft length drops to 1 at B=256 -- lower k rather than switching off
 
-Run this:
+Suggested vLLM flags (verify model compatibility before serving):
   vllm serve meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 1 \
     --max-num-seqs 64 --max-num-batched-tokens 512 --gpu-memory-utilization 0.9 \
     --kv-cache-dtype fp8 \
@@ -50,10 +81,9 @@ Diff vs your current flags:
   +speculative-config {"method":"eagle3","num_speculative_tokens":2,"num_speculative_tokens_per_batch_size":[[1,15,4],[16,63,3],[64,64,2]]}
 ```
 
-Note what that last warning does *not* say. specsim will not tell you to switch
-speculation off here, because [published measurement](https://arxiv.org/abs/2601.11580)
-shows EAGLE staying net-positive through batch 128 on H100. What it says instead is that
-the right `k` falls from 4 to 2 across the concurrency range — a schedule, not a setting.
+For this workload, [published measurement](https://arxiv.org/abs/2601.11580)
+shows EAGLE staying net-positive through batch 128 on H100. The recommended
+`k` falls from 4 to 2 as concurrency approaches 64.
 
 ## Why this exists
 
@@ -62,14 +92,9 @@ Decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding/dynamic_s
 `num_speculative_tokens_per_batch_size` takes a `[start_bs, end_bs, optimal_K]` table and
 `K=0` disables speculation for a range. The mechanism is done.
 
-**What's missing is any method for choosing the numbers.** vLLM's own documentation gives
-an example table and no methodology — no benchmarking guide, no tuning procedure, nothing
-that tells you whether *your* model on *your* GPUs at *your* traffic should drop to `k=1`
-at concurrency 64 or 256. Getting it wrong in either direction costs real money: too
-aggressive and you burn verify FLOPs at high load, too conservative and you leave 1.5x on
-the floor at low load.
-
-specsim computes that table. That is the product; the simulator underneath is machinery.
+The practical question is how to choose those ranges. A longer draft can be
+useful at low concurrency and waste verification work at high concurrency.
+Use `curve` to inspect the modeled tradeoff at each batch size.
 
 ```console
 $ specsim curve --model meta-llama/Llama-3.1-8B-Instruct --device h100_sxm --trace gsm8k
@@ -109,37 +134,27 @@ operating points the fit never saw.
 
 | | |
 |---|---|
-| Held-out step-time error | **2.00% MAPE** (n=9, worst 5.67%), across a 25× range of batch and an 800× range of KV |
+| Held-out step-time error | **2.00% MAPE** (n=9, worst 5.67%), batch sizes 3–192 and 864–55,296 KV tokens |
 | Held-out interval coverage | 9/9 inside the nominal 90% prediction interval |
 | vLLM's own available KV blocks | 12,085 observed vs **11,984 predicted — +0.84%** |
 
-That is the strongest single result here, and it is about specsim's *model* rather than
-its constants: a three-parameter linear model in `(1, kv_tokens, batched_tokens)` is
-apparently the right shape for a decode step.
-
-**The constants, meanwhile, do not transfer — and not uniformly:**
+The three-parameter model uses a fixed cost, a cost per KV token and a cost
+per batched token. The coefficients fitted on the L40S differ from the H100
+values in two directions.
 
 | Efficiency factor | H100 (third-party) | L40S (self-measured) |
 |---|---|---|
 | `HBM_KV_READ_EFFICIENCY` | 0.996 | **0.764** |
 | `HBM_WEIGHT_READ_EFFICIENCY` | 0.815 | **0.920** |
 
-They move in *opposite directions*. No single "an L40S is x% of an H100" correction could
-ever be right, which is exactly why specsim refuses uncalibrated hardware rather than
-scaling a number it already has.
-
-**It is an L40S, not an H100.** No `p5.4xlarge` was obtainable in any of 19 availability
-zones across six regions over two days — every one returned `InsufficientInstanceCapacity`,
-spot placement scores were 1/10 everywhere, and Capacity Blocks were unavailable. So the
-device that got measured is not the device specsim's shipped constants describe, and
-nothing above validates those constants. Full write-up, including the two findings that
-arrived as arithmetic that could not be true rather than as error messages, in
-[`VALIDATION.md`](VALIDATION.md#self-measured-l40s-llama-31-8b-vllm-0271) and `DECISIONS.md`
-D-014 through D-019.
+A single multiplier would miss that difference. The L40S experiment leaves the
+published H100 constants unverified. The [validation report](VALIDATION.md#reproduce-the-fit)
+and [design record](DECISIONS.md) explain the measurement setup, capacity
+constraints and remaining sources of error.
 
 ## Honest provenance
 
-Every cost estimate is tagged on two axes, and nothing user-facing prints without both:
+Cost estimates carry two kinds of metadata.
 
 | | |
 |---|---|
@@ -167,15 +182,15 @@ published third-party numbers. No H100 was obtainable (DECISIONS.md D-014).
 The raw sweep ships inside the package, so you can open the evidence rather than take the
 claim: `sqlite3 $(python -c "import specsim.profile.db as d; print(d.bundled_profile_dbs()[0])")`.
 
-**Refusal is the default.** Only H100 SXM has a calibrated operator model. Ask for any
-other device and specsim declines rather than guessing:
+**Refusal is the default.** Only H100 SXM has a calibrated operator model.
+Both `advise` and `curve` require `--allow-analytic` for other known devices.
 
 ```console
 $ specsim advise --device a100_80g_sxm ...
 REFUSED: no calibrated operator model for 'a100_80g_sxm'. specsim will not extrapolate
          kernel times across hardware -- only 'h100_sxm' has efficiency factors calibrated
          against published measurement. Re-run with --allow-analytic to get a datasheet
-         roofline bound instead, stamped LOW CONFIDENCE on every line.
+         roofline bound instead, stamped LOW CONFIDENCE.
 ```
 
 That refusal is a tested behaviour, not a docstring — see `tests/integration/test_refusal.py`.
@@ -235,8 +250,8 @@ they are established results, and specsim implements rather than discovers them:
   [**DSDE**](https://arxiv.org/pdf/2509.01083) — dynamic SD, including disabling under load
   and offloading the draft model to reclaim KV cache.
 
-specsim's contribution is narrower and more boring: **closing the loop from those results
-to a flag you can paste**, with calibrated uncertainty on every number.
+specsim turns these results into a batch-size schedule with explicit
+assumptions and uncertainty estimates.
 
 ## Comparison
 
@@ -244,8 +259,8 @@ to a flag you can paste**, with calibrated uncertainty on every number.
 |---|---|---|---|---|
 | Accuracy | +4.1% on published anchors; 2.0% held-out step time ([details](VALIDATION.md)) | <9% latency error | 6–12% MAPE on TPOT | measured, not predicted |
 | Spec decode | first-class, per-position α | not a focus | supported | the entire subject |
-| Emits runnable flags | ✅ incl. dynamic-SD table | config, not command | ✅ | ❌ |
-| Calibrated intervals | ✅ every number | point estimates | point estimates | measured spread |
+| Emits suggested flags | ✅ incl. dynamic-SD table | config, not command | ✅ | ❌ |
+| Uncertainty | Model intervals, coverage under study | point estimates | point estimates | measured spread |
 | Self-measured data | 1 device (L40S); H100 is third-party | ✅ | ✅ vendor tables | ✅ |
 
 **Where they beat specsim** — this matters more than where we win:
@@ -275,42 +290,13 @@ Deliberately out of scope for V1, and not accidental gaps:
 - Packet-level network simulation
 - Backends other than vLLM (extensible by design; only vLLM implemented)
 
-## Install
+## Contribute or validate
 
-```bash
-pip install specsim-vllm     # imports as `specsim`; the name `specsim` was taken on PyPI
-specsim info                 # what it knows, and how much of it was measured
-```
-
-No CUDA, no GPU, no HF token needed — the whole tool and its test suite run on a laptop.
-
-## Reproduce the validation
-
-The validation suite asserts against third-party traces that are fetched at run time and
-[never vendored](DECISIONS.md) (D-004: that repository carries no license), so it lives in
-the repo rather than the wheel:
-
-```bash
-git clone https://github.com/yashkgp/specsim && cd specsim
-uv pip install -e ".[dev]"
-uv run pytest tests/validation -v
-```
-
-CI runs it on every push, and a failure there is an accuracy regression, not a flake.
-
-## Contributing a profile DB
-
-If you *do* have a GPU, the highest-value contribution is a profile DB for hardware with no
-data — an actual H100 above all. `scripts/aws/` contains the harness that produced the L40S
-sweep: it launches an instance with no inbound access, runs the sweep against a budget
-guard, uploads to S3 and self-terminates, and `teardown.sh` deletes every resource it
-recorded creating. **Read it before running it — it creates billable resources.**
-
-```bash
-python -m specsim.profile --device h200_sxm --model meta-llama/Llama-3.1-8B-Instruct \
-                          --db h200.db --budget-usd 5 --hourly-usd 3.5
-python -m specsim.profile --fake ...     # dry-run the whole pipeline with no GPU
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local tests, the validation suite
+and a GPU-free profiling dry run. The highest-value hardware contribution
+is an independent H100 SXM profile. Check the measurement protocol with the
+maintainer before spending money. The scripts in `scripts/aws/` create
+billable resources.
 
 ## Design record
 
@@ -318,17 +304,12 @@ python -m specsim.profile --fake ...     # dry-run the whole pipeline with no GP
 V1 spec turned out to be wrong, with the evidence that changed it — including the four
 defects the GPU run exposed and the three launches that failed before it.
 
-[`IMPROVEMENTS.md`](IMPROVEMENTS.md) is the other half of that record: what is still wrong,
-what it would cost to fix, and which claims currently rest on the least evidence. It opens
-with four defects that need no GPU and no spend, including one number in this README that is
-correct for a reason the code cannot yet demonstrate.
+[`IMPROVEMENTS.md`](IMPROVEMENTS.md) tracks open experiments, evidence gaps and
+the cost of the next measurement.
 
-**The vLLM pin is a decision, not neglect.** specsim replicates the scheduler behaviour and
-CLI surface of exactly one version. That is 0.27.1 while upstream is at 0.28.0, because
-moving it means re-reading `vllm/v1/core/sched/scheduler.py` and regenerating the
-flag-schema snapshot that emitted flags are checked against — work that has to be done
-deliberately or not at all. CI re-checks upstream on every push and annotates the run when
-the gap opens, so it cannot quietly become an oversight (D-008).
+The scheduler replica and CLI snapshot target **vLLM 0.27.1**. Updating that pin
+requires reviewing the scheduler and regenerating the flag schema. CI reports
+version drift (D-008).
 
 ## License
 

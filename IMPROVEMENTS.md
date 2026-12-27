@@ -1,57 +1,26 @@
 # Improvements
 
-This is not a wish list. Every item below is something specsim is currently getting wrong,
-leaving on the table, or claiming without enough evidence — each with the observation that
-says so and an estimate of what fixing it costs.
-
-Ordered by **evidence-per-dollar**, because that is the axis this project has been
-optimising all along. The first section costs nothing: it is analysis of data already paid
-for. The most valuable single item in the document is in section 1, not section 3.
+The first section tracks measurement quality and changes that can be
+designed locally. Later sections describe follow-up hardware experiments
+and the evidence needed to support broader claims.
 
 Cross-references: `VALIDATION.md` "where specsim is wrong" (items 1–13), `DECISIONS.md`
 D-001 to D-020.
 
 ---
 
-## 1. Free — the data is already bought
+## 1. Measurement quality
 
-Four defects that need no GPU, no spend, and no new measurement. Two of them concern
-numbers already published in the README.
+### 1.1 Redesign the rejection-sampler experiment
 
-### 1.1 Eleven measured points sit unused, and the stage that produced them cannot do its stated job
+Older sweeps timed plain decode calls at inflated batch sizes and labelled
+them `verify`. The bundled database retains the original 11 rows. Those rows
+also used the original batch to estimate KV traffic after the batch changed.
+They cannot validate rejection cost or safely join the decode fit as recorded.
 
-`profile/collect.py` defines a `REJECTION` stage whose docstring says it "retires
-`REJECTION_SAMPLER_COST_PER_TOKEN_S`". It ran, and the shipped DB holds **11 `kind="verify"`
-samples** from it.
-
-It cannot retire that constant. The stage calls `backend.time_decode_step(batch=B*(k+1))` —
-a plain decode step with an inflated batch — against an engine constructed with no
-speculative config at all. **No rejection sampler executes during the measurement.** The
-grid varies `k` from 1 to 7, but `k` only enters as a multiplier on `batched_tokens`; every
-point is an ordinary forward pass. `REJECTION_SAMPLER_COST_PER_TOKEN_S = 1.6e-07` remains
-what it always was: derived from a vocabulary-sized gather at H100 bandwidth, tagged
-`DERIVED`, unvalidated.
-
-Two things follow:
-
-- **The stage needs redesigning, not re-running.** Isolating that kernel needs a
-  differential measurement — identical `batched_tokens` with and without speculation
-  enabled — which means a second engine with a `speculative_config`. Until then the stage
-  should not claim to retire the constant.
-- **The 11 points are ordinary decode samples wearing the wrong label**, and they are worth
-  less than they first appear. Their `batched_tokens` span **16–256**, which is inside the
-  decode grid's own 1–256 range: the budget guard cut the stage before it reached the large
-  batches its grid defines (`REJECTION_BATCHES × (k+1)` would have run to 2048). So they add
-  replication where specsim already has samples, not reach. Folding them in is still free
-  and still worth doing — more samples narrow the residual scatter — but it is a small win,
-  not the missing leverage.
-
-There is a second-order lesson in that truncation. The value-ordered stage list exists so
-that the cheapest and most valuable measurements happen first (D-016), and it worked: fit
-and holdout completed. But the stage that got cut was cut *mid-grid*, leaving a partial
-sweep whose truncation is invisible in the artifact. A stage that cannot finish its grid
-should record where it stopped, so a later reader does not mistake 11 points for the
-experiment that was designed.
+The collector no longer generates those rows. A real experiment needs two
+engines with identical token counts and speculation enabled on one. Until
+then `REJECTION_SAMPLER_COST_PER_TOKEN_S` remains derived.
 
 ### 1.2 `c_compute`'s interval spans a factor of two
 
@@ -76,64 +45,22 @@ of modelling work — and still cheaper than any measurement, since the points a
 Expect the interval to tighten before any new GPU time is bought. If it does not, that is
 itself a finding worth recording.
 
-### 1.3 The kv_blocks stage never relaunches the engine, so five of six rows are meaningless
+### 1.3 Measure KV capacity across multiple engine launches
 
-The stage loops over six `(max_num_seqs, max_num_batched_tokens, gpu_memory_utilization)`
-configs, computes a distinct prediction for each — 12416, 12272, 11984, 10832, 11408,
-12560 — and then reads `backend.num_gpu_blocks` from **the one engine that is already
-running**, six times. All six rows record the same observation, 12085. The comment above the
-loop says "Cost is the relaunches", acknowledging the relaunch that never happens.
+The collector now records the live engine settings once and skips that row
+on resume. The next experiment needs a fresh engine at each token budget and
+memory utilization. The six historical rows provide only one observation.
 
-Five of those six rows pair a prediction for config X with an observation from config Y.
+### 1.4 Replicate the screened fit
 
-**The published +0.84% is nonetheless correct, and that is worth stating precisely.** The
-live engine ran at `max_num_seqs=256, max_num_batched_tokens=8192, util=0.90`
-(`VllmBackend` defaults). The quoted row is `128/8192/0.90`. Those are different configs
-that happen to predict the same 11984 blocks, because the memory model's activation term
-scales with the token budget and not with the seat count. So the comparison is sound by
-coincidence of which variable matters — **but nothing in the code knows that.** A harness
-that cannot demonstrate its own number is right is not much better than one that is wrong.
-
-Two fixes, in order:
-
-1. **Assert, don't hope.** The stage should compare against the live engine's actual config
-   and record which row that is. One row, correctly labelled, beats six rows of which five
-   are noise. This is free.
-2. **Then relaunch.** Six engine starts rather than one turns a single validated point into
-   six, across an 8× range of token budget (2048–16384) and a 0.85–0.95 range of
-   utilisation. Budget it in minutes per config rather than seconds — the dominant cost is
-   loading 16 GB of weights, not the measurement — but it is still the cheapest real
-   validation left anywhere in this list.
-
-### 1.4 The fit accepts a point that is physically impossible
-
-The fastest decode sample in the shipped DB is **16.669 ms** at `batched_tokens=1,
-kv_tokens=160`. Reading Llama-3.1-8B's 16.06 GB of bf16 weights exactly once, at the L40S's
-full 864 GB/s and with no attention, no sampling and no overhead, takes **18.59 ms**.
-
-The measurement is 10% below the floor a decode step cannot go under. It is not a
-calibration question — it is not a number.
-
-The likely mechanism is the prefill-cancelling subtraction, `decode_step = (t_T − t_1)/(T−1)`.
-An inflated `t_1` — the first generation of the whole sweep, carrying warm-up — shrinks the
-numerator and biases the step time *downward*. The two next-fastest points, 21.2 ms and
-21.6 ms, sit comfortably above the floor, which is consistent with a first-point effect
-rather than a systematic one.
-
-This point is in the **fit** set, not the holdout, so it is currently biasing `c_fixed`.
-
-The durable fix is a gate, not a manual deletion — the same shape as
-`back_out_efficiencies` refusing an efficiency above 1.0 (D-019). specsim already knows the
-weight bytes and the device bandwidth, so it can compute this floor itself and refuse any
-fitted point beneath it. **A measurement faster than physics allows should fail loudly, and
-right now it fits quietly.** Add a discard-and-report pass, plus a warm-up generation before
-the first timed one.
+The profiler now warms up before the first timed decode and reports training
+points below the estimated dense weight-read time. `specsim replay` shows both
+fits on the original L40S data. [The methodology](VALIDATION.md#reproduce-the-fit)
+explains the assumptions. Repeat the test on a new sweep to see if the first
+point is still unusually fast.
 
 ### 1.5 Smaller things in the same class
 
-- `specsim validate --golden <dir>` accepts the flag, prints "not yet wired", and silently
-  uses the bundled set. Wire it or remove it; an option that acknowledges being ignored is
-  worse than no option.
 - The shipped DB has **zero acceptance rows**, and nothing in the DB says whether the probe
   ran and failed or never ran at all. The failure path records `acceptance_error` into the
   JSON summary, which is not part of the artifact. A run's artifact should carry its own
@@ -243,9 +170,8 @@ two uncalibrated numbers.
 
 ## 6. Product and adoption
 
-- **Publish `specsim-vllm` to PyPI.** Version is still `0.1.0.dev0`; the README tells people
-  to `pip install` something that is not there yet.
-- **The vLLM pin.** Replicating 0.27.1 while upstream is at 0.28.0. CI annotates the gap on
+- **Publish `specsim-vllm` to PyPI.** The development version installs from a checkout.
+- **The vLLM pin.** The replica targets 0.27.1. CI annotates the gap on
   every push so it cannot become an oversight (D-008), but bumping means re-reading
   `vllm/v1/core/sched/scheduler.py` and regenerating the flag-schema snapshot. Deliberate
   work, not a version chase.
@@ -281,13 +207,7 @@ README's non-goals.
 
 ## Suggested order
 
-1. §1.4 — the physical-plausibility gate. A wrong number in the fit outranks a missing one,
-   and this is an afternoon.
-2. §1.2 — the joint prefill/decode fit. This is the one with real modelling in it, and it
-   decides whether §2 needs to buy compute points at all. §1.1's eleven points come along
-   for free once the fit stops keying on `kind` alone.
-3. §1.3 — make the kv_blocks stage assert which row is live. Free, and it converts a
-   coincidentally-correct headline into a defended one.
-4. §2.1 — buy the ~100 held-out points for $2 and retire the calibration row.
-5. §5 rows 1–2 — one multi-GPU node retires two uncalibrated constants at once.
-6. §3 — an H100, whenever one becomes obtainable. Highest value, lowest controllability.
+1. Validate the joint prefill/decode model in §1.2 on separate holdouts.
+2. Repeat the L40S sweep with warm-up, prefill holdouts and more decode samples.
+3. Check KV capacity over several fresh launches before broadening device support.
+4. Collect independent H100 and multi-GPU measurements when hardware is available.

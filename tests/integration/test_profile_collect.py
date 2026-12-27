@@ -28,7 +28,6 @@ from specsim.profile.collect import (
     KV_BLOCKS,
     KV_CAPACITY_SAFETY,
     PREFILL,
-    REJECTION,
     BudgetGuard,
     collect,
     kv_capacity_tokens,
@@ -77,17 +76,16 @@ def test_full_sweep_collects_every_stage(env):
         assert report.infeasible == {"fit": 4, "holdout": 1}
         assert report.taken["decode"] == (36 - 4) + (12 - 1)
         assert report.taken["prefill"] == 5 * 3
-        assert report.taken["kv_blocks"] == 6
-        assert report.taken["verify"] == 4 * 5
+        assert report.taken["kv_blocks"] == 1
+        assert not db.step_samples(run_id, kind="verify")
 
 
 def test_stages_run_in_value_order(env):
     """A budget-cut sweep must lose the least valuable stage, not an arbitrary one."""
-    assert DEFAULT_ORDER == (FIT, HOLDOUT, PREFILL, KV_BLOCKS, REJECTION)
-    assert DEFAULT_ORDER[-1] is REJECTION
+    assert DEFAULT_ORDER == (FIT, HOLDOUT, PREFILL, KV_BLOCKS)
 
 
-def test_budget_exhaustion_stops_the_sweep_rather_than_skipping_ahead(env):
+def test_budget_exhaustion_stops_the_sweep_rather_than_skipping_ahead(env, monkeypatch):
     """Regression: a cut must not let a later, less valuable stage run anyway.
 
     Stages are value-ordered, so if stage N cannot be afforded, stage N+1 -- which is by
@@ -99,13 +97,21 @@ def test_budget_exhaustion_stops_the_sweep_rather_than_skipping_ahead(env):
     backend = FakeBackend()
     with ProfileDB.open(path) as db:
         run_id = _start(db, backend)
-        budget = BudgetGuard(budget_usd=0.30, hourly_usd=8.944, reserve_s=0.0)
-        budget.started -= 100.0  # simulate a sweep already well underway
+        budget = _generous()
+        measure = backend.time_decode_step
+
+        def exhaust_on_holdout(*, batch, prompt_len, gen_tokens):
+            if batch == 3:  # first holdout batch
+                budget.started -= budget.total_s
+            return measure(batch=batch, prompt_len=prompt_len, gen_tokens=gen_tokens)
+
+        monkeypatch.setattr(backend, "time_decode_step", exhaust_on_holdout)
         report = collect(
             backend, db, run_id=run_id, model=model, device=device,
             budget=budget, verbose=False,
         )
-        assert report.stages_cut, "expected this budget to cut something"
+        assert report.stages_cut == ["holdout", "prefill", "kv_blocks"]
+        assert "kv_blocks" not in report.taken
         # Whatever was cut, everything after it is also reported as unmeasured, and
         # nothing after the cut point ran.
         first_cut = next(
@@ -269,7 +275,7 @@ def test_points_exceeding_kv_capacity_are_dropped_not_measured(env):
         (b, c)
         for b in FIT_BATCHES
         for c in FIT_CONTEXTS
-        if b * (c + GEN_TOKENS // 2) > limit
+        if b * (c + GEN_TOKENS) > limit
     ]
     assert over, "grid no longer has an infeasible point; this test would prove nothing"
 
@@ -316,3 +322,72 @@ def test_sweeping_a_dtype_the_engine_is_not_running_is_refused(env):
         )
         assert report.taken["decode"] > 0
         assert {r.kv_dtype for r in db.step_samples(run_id, kind="decode")} == {"bf16"}
+
+
+def test_only_the_live_engine_config_is_measured_once(env):
+    import sqlite3
+
+    model, device, path = env
+    backend = FakeBackend(max_num_seqs=96, max_num_batched_tokens=4096,
+                          gpu_memory_utilization=0.87)
+    with ProfileDB.open(path) as db:
+        run_id = _start(db, backend)
+        for _ in range(2):
+            collect(backend, db, run_id=run_id, model=model, device=device,
+                    budget=_generous(), order=(KV_BLOCKS,), verbose=False)
+    with sqlite3.connect(path) as conn:
+        rows = conn.execute(
+            "SELECT max_num_seqs, max_num_batched_tokens, gpu_memory_utilization, "
+            "num_gpu_blocks FROM kv_block_samples"
+        ).fetchall()
+    assert rows == [(96, 4096, 0.87, backend.num_gpu_blocks)]
+
+
+def test_holdout_uses_the_running_cache_format(env):
+    model, device, path = env
+    backend = FakeBackend(kv_cache_dtype="fp8")
+    with ProfileDB.open(path) as db:
+        run_id = _start(db, backend)
+        collect(backend, db, run_id=run_id, model=model, device=device,
+                budget=_generous(), kv_dtypes=("fp8",), order=(HOLDOUT,), verbose=False)
+        assert {s.kv_dtype for s in db.step_samples(run_id)} == {"fp8"}
+
+
+def test_first_timed_difference_omits_the_warmup(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    from specsim.profile.backend import VllmBackend
+
+    monkeypatch.setitem(sys.modules, "vllm", Mock())
+    backend = VllmBackend(MODEL)
+    generate = Mock(side_effect=[20.0, 1.0, 1.63, 1.0, 1.63])
+    monkeypatch.setattr(backend, "_generate_seconds", generate)
+    for _ in range(2):
+        t = backend.time_decode_step(batch=1, prompt_len=128, gen_tokens=64)
+        assert t.median_s == pytest.approx(0.01)
+    assert [call.kwargs["max_tokens"] for call in generate.call_args_list] == [2, 1, 64, 1, 64]
+
+
+def test_acceptance_engine_startup_failure_preserves_the_fit(env, monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    from specsim.profile import __main__ as profiler
+    from specsim.profile import acceptance_probe, backend
+
+    _, _, path = env
+    out = path.with_suffix(".json")
+    engine = FakeBackend()
+    closed = Mock()
+    monkeypatch.setattr(engine, "close", closed)
+    monkeypatch.setattr(backend, "VllmBackend", lambda *args, **kwargs: engine)
+    monkeypatch.setattr(profiler, "_nvidia_smi", lambda query: "mock")
+    monkeypatch.setattr(acceptance_probe, "VllmAcceptanceSource",
+                        Mock(side_effect=RuntimeError("second engine failed")))
+    profiler.main(["--db", str(path), "--json-out", str(out), "--budget-usd", "1",
+                   "--hourly-usd", "1"])
+    closed.assert_called_once()
+    result = json.loads(out.read_text())
+    assert "fit" in result
+    assert "second engine failed" in result["acceptance_error"]

@@ -6,8 +6,8 @@ reason: this code runs on a clock that costs money.
 **Value-ordered.** Stages run most-valuable first, so a sweep cut short by its budget
 loses the least useful measurement rather than an arbitrary one. The ordering is not
 cosmetic -- the cheapest stage (:data:`HOLDOUT`, four minutes) is the one that converts a
-"not claimed" row in VALIDATION.md, while the most expensive (:data:`REJECTION`) retires
-a constant that only matters at large batch with large ``k``.
+"not claimed" row in VALIDATION.md. A plain decode engine cannot measure speculative
+verification or rejection sampling, so those stages require a separate experiment.
 
 **Resumable.** Every point commits to the ProfileDB as it is taken, and a restarted sweep
 skips what it already holds. A killed run loses seconds, not the session.
@@ -38,14 +38,6 @@ HOLDOUT_BATCHES = (3, 12, 48, 192)
 HOLDOUT_CONTEXTS = (256, 1024, 4096)
 PREFILL_CHUNKS = (512, 1024, 2048, 4096, 8192)
 PREFILL_PREFIXES = (0, 2048, 8192)
-KV_BLOCK_CONFIGS = (
-    # (max_num_seqs, max_num_batched_tokens, gpu_memory_utilization)
-    (32, 2048, 0.90), (64, 4096, 0.90), (128, 8192, 0.90),
-    (256, 8192, 0.85), (256, 16384, 0.90), (512, 16384, 0.95),
-)
-REJECTION_BATCHES = (8, 32, 128, 256)
-REJECTION_KS = (1, 2, 3, 5, 7)
-
 GEN_TOKENS = 64
 """Decode steps per timing point. The difference method divides by ``GEN_TOKENS - 1``, so
 this sets how much per-call overhead is amortised away."""
@@ -62,10 +54,9 @@ class Stage:
 FIT = Stage("fit", "the three roofline coefficients, self-measured")
 HOLDOUT = Stage("holdout", "out-of-sample MAPE -- converts a 'not claimed' row")
 PREFILL = Stage("prefill", "completes the prefill half of the MAPE row")
-KV_BLOCKS = Stage("kv_blocks", "retires the activation term's +/-30%")
-REJECTION = Stage("rejection", "retires REJECTION_SAMPLER_COST_PER_TOKEN_S; cut first")
+KV_BLOCKS = Stage("kv_blocks", "check the live engine's reported KV capacity")
 
-DEFAULT_ORDER: tuple[Stage, ...] = (FIT, HOLDOUT, PREFILL, KV_BLOCKS, REJECTION)
+DEFAULT_ORDER: tuple[Stage, ...] = (FIT, HOLDOUT, PREFILL, KV_BLOCKS)
 
 
 # -- budget ------------------------------------------------------------------------------
@@ -140,7 +131,7 @@ class CollectReport:
             lines.append(f"  resumed: {self.resumed} points already in the DB were skipped")
         if self.infeasible:
             detail = ", ".join(f"{s}: {n}" for s, n in self.infeasible.items())
-            lines.append(f"  dropped, exceeds device KV capacity: {detail}")
+            lines.append(f"  dropped, exceeds device KV capacity or batch limit: {detail}")
         for stage, why in self.unavailable.items():
             lines.append(f"  {stage} UNAVAILABLE: {why}")
         if self.stages_cut:
@@ -275,6 +266,9 @@ def collect(
                 f"each."
             )
 
+    if backend.tp_size != 1:
+        raise ValueError("the profiling grid currently supports tp_size=1 only")
+
     # Hand the backend the capacity the collector believes in, so its single-wave guard
     # does not have to read a vLLM internal (D-016).
     if hasattr(backend, "kv_capacity_tokens"):
@@ -290,8 +284,7 @@ def collect(
             holdout = stage is HOLDOUT
             batches = HOLDOUT_BATCHES if holdout else FIT_BATCHES
             contexts = HOLDOUT_CONTEXTS if holdout else FIT_CONTEXTS
-            dtypes = ("bf16",) if holdout else kv_dtypes
-            for batch, ctx, kv_dtype in _decode_points(batches, contexts, dtypes):
+            for batch, ctx, kv_dtype in _decode_points(batches, contexts, kv_dtypes):
                 kv_tokens = batch * (ctx + GEN_TOKENS // 2)
                 key = ("decode", 1, kv_dtype, batch, kv_tokens)
                 if key in already:
@@ -304,10 +297,11 @@ def collect(
                 # batch we asked for. That silently corrupts c_compute. Four of the 36
                 # fit points exceed even an H100's KV capacity at this model, so this is
                 # not a fallback-device concern (D-015).
-                if kv_tokens > KV_CAPACITY_SAFETY * kv_capacity_tokens(model, device, kv_dtype):
+                capacity = KV_CAPACITY_SAFETY * kv_capacity_tokens(model, device, kv_dtype)
+                if batch > backend.max_num_seqs or batch * (ctx + GEN_TOKENS) > capacity:
                     report.infeasible[stage.name] = report.infeasible.get(stage.name, 0) + 1
                     note(f"    b={batch:<4} kv={kv_tokens:<8} {kv_dtype:<5} "
-                         f"SKIPPED: exceeds KV capacity, would measure a smaller batch")
+                         f"SKIPPED: would measure a smaller batch")
                     continue
                 est = predict_step_s(
                     model, device, batched_tokens=batch, kv_tokens=kv_tokens, kv_dtype=kv_dtype
@@ -340,66 +334,40 @@ def collect(
                            t.p90_s, t.n_steps, False)
 
         elif stage is KV_BLOCKS:
-            # No traffic: the number is on the startup banner. Cost is the relaunches,
-            # which is why this is folded in rather than given its own session.
+            # One engine launch gives one observation, only for its own settings.
             from specsim.cost.memory import compute_budget
 
-            for seqs, tokens, util in KV_BLOCK_CONFIGS:
-                if not budget.affords(180.0):
-                    report.skipped[stage.name] = report.skipped.get(stage.name, 0) + 1
-                    cut = True
-                    continue
-                cfg = DeployConfig(
-                    tp_size=1, max_num_seqs=seqs, max_num_batched_tokens=tokens,
-                    dtype="bf16", kv_dtype=kv_dtypes[0], gpu_memory_utilization=util,
-                    enable_prefix_caching=False, proposer="off", num_speculative_tokens=0,
-                )
-                predicted = compute_budget(model, device, cfg).num_kv_blocks.mean
+            cfg = DeployConfig(
+                tp_size=backend.tp_size, max_num_seqs=backend.max_num_seqs,
+                max_num_batched_tokens=backend.max_num_batched_tokens,
+                gpu_memory_utilization=backend.gpu_memory_utilization,
+                dtype="bf16", kv_dtype=backend.kv_dtype, enable_prefix_caching=False,
+                proposer="off", num_speculative_tokens=0,
+            )
+            if db.has_kv_blocks(run_id, cfg):
+                report.resumed += 1
+            else:
                 try:
                     observed = backend.num_gpu_blocks
                 except RuntimeError as exc:
-                    # This stage, alone in the sweep, needs a number that lives behind a
-                    # vLLM attribute path -- and under the multiprocess engine it may not
-                    # be readable from this process at all. Losing it must cost this
-                    # stage, not the run: fit and holdout are worth more and have already
-                    # completed by the time we get here. Reported, never silent.
+                    # The multiprocess engine may not expose the block count.
                     note(f"    kv_blocks unavailable: {exc}")
                     report.unavailable[stage.name] = str(exc)
-                    break
-                db.add_kv_blocks(
-                    run_id, tp_size=1, kv_dtype=kv_dtypes[0], max_num_seqs=seqs,
-                    max_num_batched_tokens=tokens, gpu_memory_utilization=util,
-                    num_gpu_blocks=observed, block_size=16, predicted_blocks=predicted,
-                )
-                report.taken["kv_blocks"] = report.taken.get("kv_blocks", 0) + 1
-                note(
-                    f"    seqs={seqs:<4} tok={tokens:<6} util={util}  "
-                    f"observed {observed:>7} blocks  predicted {predicted:>9.0f}  "
-                    f"({(observed - predicted) / predicted * 100:+6.1f}%)"
-                )
-
-        elif stage is REJECTION:
-            for batch in REJECTION_BATCHES:
-                for k in REJECTION_KS:
-                    batched = batch * (k + 1)
-                    kv_tokens = batch * 512
-                    key = ("verify", 1, kv_dtypes[0], batched, kv_tokens)
-                    if key in already:
-                        report.resumed += 1
-                        continue
-                    est = predict_step_s(
-                        model, device, batched_tokens=batched, kv_tokens=kv_tokens,
-                        kv_dtype=kv_dtypes[0],
-                    ) * (GEN_TOKENS + 1) * 2
-                    if not budget.affords(est):
-                        report.skipped[stage.name] = report.skipped.get(stage.name, 0) + 1
-                        cut = True
-                        continue
-                    t = backend.time_decode_step(
-                        batch=batched, prompt_len=512, gen_tokens=GEN_TOKENS
+                else:
+                    predicted = compute_budget(model, device, cfg).num_kv_blocks.mean
+                    db.add_kv_blocks(
+                        run_id, tp_size=cfg.tp_size, kv_dtype=cfg.kv_dtype,
+                        max_num_seqs=cfg.max_num_seqs,
+                        max_num_batched_tokens=cfg.max_num_batched_tokens,
+                        gpu_memory_utilization=cfg.gpu_memory_utilization,
+                        num_gpu_blocks=observed, block_size=16, predicted_blocks=predicted,
                     )
-                    record("verify", batched, kv_tokens, kv_dtypes[0], t.median_s,
-                           t.p10_s, t.p90_s, t.n_steps, False)
+                    report.taken["kv_blocks"] = 1
+                    note(
+                        f"    seqs={cfg.max_num_seqs} tok={cfg.max_num_batched_tokens} "
+                        f"util={cfg.gpu_memory_utilization} observed {observed} blocks "
+                        f"predicted {predicted:.0f}"
+                    )
 
         if cut:
             # Stop the whole sweep, do not fall through to later stages.

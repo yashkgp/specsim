@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from specsim.constants import CI_Z_90, UNLOCKED_CLOCK_CI_WIDENING
 from specsim.cost.analytic import LinearStepModel
 from specsim.profile.db import StepSample
-from specsim.types import Estimate, Fidelity, Provenance
+from specsim.types import DeviceSpec, Estimate, Fidelity, ModelSpec, Provenance
 
 MIN_SAMPLES = 8
 """Fewer than this and a three-parameter fit is not worth reporting an interval for."""
@@ -115,6 +115,32 @@ def _solve_3x3(a: list[list[float]], b: list[float]) -> tuple[list[float], list[
     inv = [[cof[i][j] / det for j in range(3)] for i in range(3)]
     x = [sum(inv[i][j] * b[j] for j in range(3)) for i in range(3)]
     return x, inv
+
+
+def screen_decode_fit(
+    samples: Sequence[StepSample], model: ModelSpec, device: DeviceSpec
+) -> tuple[list[StepSample], list[str]]:
+    """Screen dense single-GPU bf16 training timings, preserving all raw rows.
+
+    Assume one weight pass at peak bandwidth. Exempt the input embedding lookup
+    and one full L2 cache of resident weights. Sparse routing and sharded models
+    do not have this traffic pattern. Never select holdout data by response time.
+    """
+    embedding_bytes = 2 * model.vocab_size * model.hidden_size
+    floor = (model.param_bytes - embedding_bytes - device.l2_bytes) / device.hbm_bandwidth_bytes_s
+    kept, excluded = [], []
+    for row in samples:
+        if (
+            not model.is_moe and row.tp_size == 1 and row.kind == "decode"
+            and not row.holdout and row.median_s < floor
+        ):
+            excluded.append(
+                f"batched={row.batched_tokens} kv={row.kv_tokens}: "
+                f"{row.median_s * 1e3:.3f} ms below weight-read estimate {floor * 1e3:.3f} ms"
+            )
+        else:
+            kept.append(row)
+    return kept, excluded
 
 
 def fit_linear_step_model(

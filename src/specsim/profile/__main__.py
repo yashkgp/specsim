@@ -20,14 +20,20 @@ from specsim.hw.device import load_device
 from specsim.model.spec import load_model
 from specsim.profile.acceptance_probe import (
     DEFAULT_DOMAINS,
+    AcceptanceSource,
     FakeAcceptanceSource,
     domain_transfer_ratio,
     probe,
 )
-from specsim.profile.backend import FakeBackend
+from specsim.profile.backend import Backend, FakeBackend
 from specsim.profile.collect import BudgetGuard, collect
 from specsim.profile.db import ProfileDB
-from specsim.profile.fit import FitError, evaluate_holdout, fit_linear_step_model
+from specsim.profile.fit import (
+    FitError,
+    evaluate_holdout,
+    fit_linear_step_model,
+    screen_decode_fit,
+)
 
 
 def _nvidia_smi(query: str) -> str | None:
@@ -84,12 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hourly-usd", type=float, required=True)
     p.add_argument(
         "--kv-dtypes", default="bf16",
-        help=(
-            "KV cache dtypes to sweep. One engine runs one KV dtype for its lifetime, so "
-            "more than one value here needs one engine start per dtype and roughly four "
-            "extra minutes each. bf16 by default because that is what the published H100 "
-            "coefficients specsim calibrates against were measured at."
-        ),
+        help="One KV cache dtype per run. Start a separate run for each dtype.",
     )
     p.add_argument("--resume-run", type=int, default=None)
     p.add_argument(
@@ -111,12 +112,14 @@ def main(argv: list[str] | None = None) -> int:
     device = load_device(args.device)
     model = load_model(args.model)
     kv_dtypes = tuple(x.strip() for x in args.kv_dtypes.split(",") if x.strip())
+    if len(kv_dtypes) != 1:
+        p.error("--kv-dtypes requires exactly one dtype per run")
     hf_repo = args.hf_repo or args.model
     if hf_repo != args.model:
         print(f"spec: {args.model}\nweights: {hf_repo} (architecture-identical mirror)")
 
     if args.fake:
-        backend: object = FakeBackend()
+        backend: Backend = FakeBackend(kv_cache_dtype=kv_dtypes[0])
         locked = True
     else:
         from specsim.profile.backend import VllmBackend
@@ -142,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             started_utc=datetime.now(UTC).isoformat(),
             device=args.device,
             model_hf_id=args.model,
-            vllm_version=backend.vllm_version,  # type: ignore[attr-defined]
+            vllm_version=backend.vllm_version,
             specsim_version="0.1.0.dev0",
             clocks_locked=locked,
             gpu_name=_nvidia_smi("name"),
@@ -150,17 +153,28 @@ def main(argv: list[str] | None = None) -> int:
             notes=_run_notes(args.notes, hf_repo),
         )
 
-        report = collect(
-            backend, db, run_id=run_id, model=model, device=device,  # type: ignore[arg-type]
-            budget=budget, kv_dtypes=kv_dtypes,
-        )
+        try:
+            report = collect(
+                backend, db, run_id=run_id, model=model, device=device,
+                budget=budget, kv_dtypes=kv_dtypes,
+            )
+        finally:
+            # Release the timing engine before starting the acceptance engine.
+            backend.close()
         print("\n" + report.summary())
 
         result: dict[str, object] = {"run_id": run_id, "spent_usd": budget.spent_usd()}
 
+        training = db.step_samples(run_id, kind="decode", holdout=False)
+        if not args.fake:
+            training, excluded = screen_decode_fit(training, model, device)
+            result["excluded_from_fit"] = excluded
+            for reason in excluded:
+                print(f"Excluded from fit: {reason}", file=sys.stderr)
+
         try:
             fit = fit_linear_step_model(
-                db.step_samples(run_id, kind="decode", holdout=False),
+                training,
                 device_name=args.device, clocks_locked=locked,
             )
         except FitError as exc:
@@ -182,15 +196,6 @@ def main(argv: list[str] | None = None) -> int:
                                      "n": ho.n_samples}
 
         if not args.skip_acceptance:
-            source: object = FakeAcceptanceSource() if args.fake else None
-            if source is None:
-                from specsim.profile.acceptance_probe import VllmAcceptanceSource
-
-                source = VllmAcceptanceSource(
-                    hf_repo,
-                    proposer_config={"method": "ngram", "num_speculative_tokens": 5,
-                                     "prompt_lookup_max": 4},
-                )
             print("\n[acceptance]")
             # Last and least valuable stage, and the one that starts a second engine and
             # fetches third-party datasets -- so it has the most ways to fail. It must not
@@ -198,8 +203,19 @@ def main(argv: list[str] | None = None) -> int:
             # committed, and losing the JSON summary to a dataset download would be the
             # same value inversion D-016 fixed in collect.
             try:
+                source: AcceptanceSource
+                if args.fake:
+                    source = FakeAcceptanceSource()
+                else:
+                    from specsim.profile.acceptance_probe import VllmAcceptanceSource
+
+                    source = VllmAcceptanceSource(
+                        hf_repo,
+                        proposer_config={"method": "ngram", "num_speculative_tokens": 5,
+                                         "prompt_lookup_max": 4},
+                    )
                 results = probe(
-                    source, db, run_id=run_id,  # type: ignore[arg-type]
+                    source, db, run_id=run_id,
                     target_model=args.model,
                     proposers=("ngram",), domains=DEFAULT_DOMAINS,
                 )
